@@ -1,10 +1,10 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.45.4';
 import { encodeBase64 } from 'jsr:@std/encoding/base64';
-import * as OTPAuth from 'npm:otpauth@9.3.4';
+import { HttpError, LIMITS, must, email, phone, shortText, questions, audioIndex, boundedRequest, digest, allowedEmail } from './security.ts';
 
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
 const SERVICE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
-const admin = createClient(SUPABASE_URL, SERVICE_KEY);
+const admin = createClient(SUPABASE_URL, SERVICE_KEY, { auth: { persistSession: false, autoRefreshToken: false } });
 const PANEL_URL = 'https://bettercallcenters.github.io/reclu-web/';
 
 let CFG: Record<string, string> | null = null;
@@ -15,28 +15,62 @@ async function cfg() {
     CFG = Object.fromEntries((data || []).map((r: any) => [r.key, r.value]));
     cfgAt = Date.now();
   }
-  return CFG;
+  return CFG!;
 }
 const EVAL_MODEL_DEFAULT = 'claude-opus-4-8';
 const esc = (s: string) => String(s || '').replace(/[<>&]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c]!));
 
-const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'content-type, x-reclu-token', 'access-control-allow-methods': 'GET, POST, OPTIONS' };
+const CORS = { 'access-control-allow-origin': 'https://bettercallcenters.github.io', 'vary': 'Origin', 'access-control-allow-headers': 'content-type, authorization', 'access-control-allow-methods': 'GET, POST, OPTIONS' };
 const j = (o: unknown, status = 200) => new Response(JSON.stringify(o), { status, headers: { 'content-type': 'application/json', ...CORS } });
 
-async function validCode(c: Record<string, string>, code: string) {
-  if (!code) return false;
-  if (c.recruiter_password && code === c.recruiter_password) return true;
-  const secret = c.totp_secret;
-  if (secret) {
-    try { const totp = new OTPAuth.TOTP({ secret: OTPAuth.Secret.fromBase32(secret), digits: 6, period: 30 }); return totp.validate({ token: code, window: 1 }) !== null; } catch { return false; }
-  }
-  return false;
+const ALLOWED_EMAILS = Deno.env.get('RECLU_ALLOWED_EMAILS') || '';
+async function rate(scope: string, max: number, seconds: number) {
+  const { data, error } = await admin.rpc('reclu_rate', { p_scope: scope, p_max: max, p_seconds: seconds });
+  if (error) throw new HttpError(503, 'Control de acceso no disponible.');
+  must(data === true, 'Demasiados intentos. Intenta más tarde.', 429);
 }
-
-async function sesionValida(token: string) {
-  if (!token) return false;
-  const { data } = await admin.from('reclu_sesiones').select('expira').eq('token', token).single();
-  return !!(data && new Date(data.expira) > new Date());
+async function actor(req: Request) {
+  const token = req.headers.get('authorization')?.replace(/^Bearer /i, '') || '';
+  must(!!token, 'Inicia sesión en el panel.', 401);
+  const { data, error } = await admin.auth.getUser(token);
+  must(!error && data.user?.email_confirmed_at && allowedEmail(data.user.email || '', ALLOWED_EMAILS), 'No autorizado.', 401);
+  return data.user!.id;
+}
+async function login(req: Request, verify = false) {
+  const b = await req.json(); const address = email(b.email);
+  await rate('auth-global', 100, 3600);
+  await rate('auth-' + await digest(address), verify ? 10 : 3, 3600);
+  must(allowedEmail(address, ALLOWED_EMAILS), 'No autorizado.', 403);
+  // A separate client prevents an OTP session from replacing the service role client.
+  const auth = createClient(SUPABASE_URL, SERVICE_KEY, { auth: { persistSession: false, autoRefreshToken: false } });
+  if (verify) {
+    must(/^\d{6,10}$/.test(String(b.code || '')), 'Código no válido.');
+    const { data, error } = await auth.auth.verifyOtp({ email: address, token: String(b.code), type: 'email' });
+    must(!error && data.session, 'Código no válido o vencido.', 401);
+    return j({ token: data.session!.access_token, expires_at: data.session!.expires_at });
+  }
+  const c = await cfg();
+  if (!c.resend_key || !c.email_from) {
+    const { error } = await auth.auth.signInWithOtp({ email: address, options: { shouldCreateUser: true, emailRedirectTo: PANEL_URL } });
+    must(!error, 'No se pudo enviar el acceso. Espera unos minutos e intenta de nuevo.', 503);
+    return j({ ok: true, link: true });
+  }
+  const { data, error } = await auth.auth.admin.generateLink({ type: 'magiclink', email: address });
+  must(!error && data.properties?.email_otp, 'No se pudo preparar el acceso.', 503);
+  const r = await fetch('https://api.resend.com/emails', { method: 'POST', headers: { Authorization: `Bearer ${c.resend_key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ from: c.email_from, to: address, subject: 'Tu código para el panel de reclutamiento', text: `Tu código de acceso: ${data.properties!.email_otp}. Si no lo solicitaste, ignora este correo.` }), signal: AbortSignal.timeout(15000) });
+  must(r.ok, 'No se pudo enviar el código.', 503); return j({ ok: true });
+}
+async function reserve(id: string, user: string, fingerprint: string) {
+  await rate('ai-user-' + user, 10, 86400);
+  const { data, error } = await admin.rpc('reclu_ai_reserve', { p_service: 'reclu', p_operation: 'evaluation', p_dedupe: fingerprint, p_actor: user, p_subject: id, p_model: EVAL_MODEL_DEFAULT });
+  if (error) throw new HttpError(error.message.includes('AI_DUPLICATE') ? 409 : 429, 'Evaluación pausada, repetida o límite alcanzado.');
+  return String(data);
+}
+async function auditCall(job: string, provider: string, operation: string, model: string, r: Response, usage: unknown) {
+  const { error } = await admin.from('reclu_ai_calls').insert({ job_id: job, provider, operation, model, request_id: r.headers.get('request-id') || r.headers.get('x-request-id'), status: r.status, usage });
+  console.info(JSON.stringify({ service: 'reclu', job, provider, operation, model, request_id: r.headers.get('request-id') || r.headers.get('x-request-id'), status: r.status, usage }));
+  must(!error, 'No se pudo guardar el registro de consumo.', 503);
 }
 
 const s5 = { type: 'integer', enum: [1, 2, 3, 4, 5] };
@@ -57,23 +91,25 @@ const SCHEMA = {
   required: ['idioma_detectado','puntuacion_general','recomendacion','resumen','criterios','preguntas','fortalezas','preocupaciones','banderas_rojas'],
 };
 
-async function transcribe(bytes: Uint8Array, filename: string, mime: string) {
-  const key = (await cfg()).openai_key;
+async function transcribe(bytes: Uint8Array, filename: string, mime: string, job: string) {
+  const key = Deno.env.get('RECLU_OPENAI_API_KEY');
   if (!key) throw new Error('Falta openai_key en reclu_config');
   const fd = new FormData();
-  fd.append('file', new Blob([bytes], { type: mime || 'application/octet-stream' }), filename);
+  fd.append('file', new Blob([new Uint8Array(bytes).buffer], { type: mime || 'application/octet-stream' }), filename);
   fd.append('model', 'whisper-1');
   fd.append('response_format', 'json');
-  const r = await fetch('https://api.openai.com/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: `Bearer ${key}` }, body: fd });
-  if (!r.ok) throw new Error('Whisper ' + r.status + ': ' + await r.text());
-  return (await r.json()).text || '';
+  const r = await fetch('https://api.openai.com/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: `Bearer ${key}` }, body: fd, signal: AbortSignal.timeout(90000) });
+  const data = await r.json().catch(() => ({}));
+  await auditCall(job, 'openai', 'transcription', 'whisper-1', r, data.usage || {});
+  must(r.ok, 'No se pudo transcribir la grabación.', 502);
+  return data.text || '';
 }
 
-async function evaluate(respuestas: any[], puesto: any, cv: any) {
+async function evaluate(respuestas: any[], puesto: any, cv: any, job: string) {
   const c = await cfg();
-  const key = c.anthropic_key;
+  const key = Deno.env.get('RECLU_ANTHROPIC_API_KEY');
   if (!key) throw new Error('Falta anthropic_key en reclu_config');
-  const model = c.eval_model || EVAL_MODEL_DEFAULT;
+  const model = EVAL_MODEL_DEFAULT; // Explicit allowlist: configuration cannot select another model.
   const system = 'Eres un reclutador experto que evalua candidatos para un centro de llamadas bilingue. Recibes: (1) que buscamos, (2) el CURRICULUM del candidato, y (3) cada PREGUNTA con la transcripcion del audio en que la respondio. Los dos criterios de mayor peso son EXPERIENCIA (respaldala con el curriculum y el audio) y CARISMA (energia, calidez y actitud de servicio). Evalua de forma justa, concreta y honesta, SIEMPRE en espanol. Si una respuesta esta vacia, marca respondio=false. No inventes nada.';
   const bloque = respuestas.map((r, i) => `PREGUNTA ${i+1}: ${r.pregunta}\nRESPUESTA (audio transcrito): """${(r.transcripcion||'').trim() || '(sin respuesta)'}"""`).join('\n\n');
   let prompt = `QUE BUSCAMOS:\n${puesto?.instrucciones || ''}\n\n`;
@@ -84,13 +120,16 @@ async function evaluate(respuestas: any[], puesto: any, cv: any) {
   const content = cv?.kind === 'pdf'
     ? [{ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: cv.base64 } }, { type: 'text', text: prompt }]
     : prompt;
+  must(prompt.length <= 50000, 'El contenido es demasiado extenso.');
   const r = await fetch('https://api.anthropic.com/v1/messages', {
+    signal: AbortSignal.timeout(90000),
     method: 'POST',
     headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
     body: JSON.stringify({ model, max_tokens: 4000, thinking: { type: 'adaptive' }, output_config: { format: { type: 'json_schema', schema: SCHEMA } }, system, messages: [{ role: 'user', content }] }),
   });
-  if (!r.ok) throw new Error('Claude ' + r.status + ': ' + await r.text());
-  const data = await r.json();
+  const data = await r.json().catch(() => ({}));
+  await auditCall(job, 'anthropic', 'evaluation', model, r, data.usage || {});
+  must(r.ok, 'No se pudo completar la evaluación.', 502);
   const tb = (data.content || []).find((b: any) => b.type === 'text');
   if (!tb) throw new Error('La evaluacion no devolvio texto');
   return JSON.parse(tb.text);
@@ -152,58 +191,54 @@ async function vista(req: Request) {
 function audioExt(mime: string) { return mime.includes('webm') ? 'webm' : mime.includes('ogg') ? 'ogg' : mime.includes('wav') ? 'wav' : (mime.includes('mp4') || mime.includes('m4a')) ? 'm4a' : mime.includes('mpeg') ? 'mp3' : 'webm'; }
 
 async function aplicar(req: Request) {
-  const c = await cfg();
+  await rate('applications-global', 30, 3600);
   const form = await req.formData();
-  const candidato = String(form.get('candidato') || '').trim();
-  const whatsapp = String(form.get('whatsapp') || '').trim();
-  const correo = String(form.get('correo') || '').trim();
-  const ubicacion = String(form.get('ubicacion') || '').trim();
-  const puesto_id = String(form.get('puesto_id') || '').trim();
+  const candidato = shortText(form.get('candidato'), 150, 'Nombre');
+  const whatsapp = phone(form.get('whatsapp')), correo = email(form.get('correo'));
+  const ubicacion = shortText(form.get('ubicacion'), 150, 'Ciudad');
+  const puesto_id = shortText(form.get('puesto_id'), 80, 'Puesto');
   const cvTexto = String(form.get('cvTexto') || '').trim();
-  let preguntas: string[] = [];
-  try { preguntas = JSON.parse(String(form.get('preguntas') || '[]')); } catch { preguntas = []; }
-  if (!candidato) return j({ error: 'Falta el nombre.' }, 400);
-  if (!whatsapp) return j({ error: 'Falta el WhatsApp.' }, 400);
-  if (!correo) return j({ error: 'Falta el correo.' }, 400);
-  if (!ubicacion) return j({ error: 'Falta la ciudad.' }, 400);
-  if (!puesto_id) return j({ error: 'Falta el puesto.' }, 400);
+  must(cvTexto.length <= LIMITS.text, 'Curriculum demasiado largo.');
   const cvFile = form.get('cv');
-  if (!(cvFile instanceof File) && !cvTexto) return j({ error: 'Falta el curriculum.' }, 400);
-  const audios: { idx: number; file: File }[] = [];
-  for (const [k, v] of form.entries()) if (k.startsWith('audio_') && v instanceof File) audios.push({ idx: Number(k.slice(6)), file: v });
-  audios.sort((a, b) => a.idx - b.idx);
-  if (!audios.length) return j({ error: 'Faltan las grabaciones.' }, 400);
-  const whatsapp_norm = whatsapp.replace(/[^0-9]/g, '');
-  const dupMsg = 'Este numero de WhatsApp o correo ya envio una aplicacion para este puesto. Si ya mandaste tus audios antes, no necesitas volver a enviarlos. Gracias!';
-  const { data: dupC } = await admin.from('reclu_candidatos').select('id').eq('puesto_id', puesto_id).ilike('correo', correo).limit(1);
-  if (dupC && dupC.length) return j({ error: dupMsg }, 409);
-  if (whatsapp_norm) { const { data: dupT } = await admin.from('reclu_candidatos').select('id').eq('puesto_id', puesto_id).eq('whatsapp_norm', whatsapp_norm).limit(1); if (dupT && dupT.length) return j({ error: dupMsg }, 409); }
-  const { data: puesto } = await admin.from('reclu_puestos').select('*').eq('id', puesto_id).single();
-  if (!puesto) return j({ error: 'Puesto no encontrado.' }, 400);
+  must((cvFile instanceof File && cvFile.size > 0 && cvFile.size <= LIMITS.cv && ['application/pdf','text/plain'].includes(cvFile.type)) || (!(cvFile instanceof File) && cvTexto.length >= 10), 'Curriculum no válido (máximo 2 MB).');
+  const { data: puesto, error: pe } = await admin.from('reclu_puestos').select('*').eq('id', puesto_id).single();
+  must(!pe && puesto && puesto.activo !== false, 'Vacante no disponible.');
+  const preguntas = questions(puesto.preguntas); // Never trust client-supplied questions.
+  const audios: { idx: number; file: File }[] = [], seen = new Set<number>();
+  for (const [key, file] of form.entries()) if (key.startsWith('audio_')) {
+    const idx = audioIndex(key, preguntas.length);
+    must(file instanceof File && file.size > 0 && file.size <= LIMITS.audio && /^audio\/(webm|ogg|wav|x-wav|mpeg|mp4|m4a)(;.*)?$/.test(file.type) && !seen.has(idx), 'Grabación no válida (máximo 3 MB).');
+    seen.add(idx); audios.push({ idx, file });
+  }
+  must(preguntas.every((q, i) => q.toLowerCase().includes('opcional') || seen.has(i)), 'Faltan grabaciones.');
+  await rate('application-' + await digest(correo), 3, 86400);
+  const { data: existing, error: ee } = await admin.from('reclu_candidatos').select('id,correo,whatsapp_norm').eq('puesto_id', puesto_id);
+  must(!ee, 'No se pudo verificar la candidatura.', 503);
+  must(!(existing || []).some(x => String(x.correo || '').trim().toLowerCase() === correo || x.whatsapp_norm === whatsapp), 'Ya recibimos una aplicación para este puesto.', 409);
   const id = crypto.randomUUID();
-  let cv_path: string | null = null, cv_nombre: string | null = null, cv_mime: string | null = null, cv_texto: string | null = null, cvEval: any = null;
+  // Atomic unique claims happen before storage and before any possible paid operation.
+  const { error: claimError } = await admin.from('reclu_admissions').insert({ id, puesto_id, email_hash: await digest(correo), phone_hash: await digest(whatsapp) });
+  must(!claimError, 'Candidatura repetida o temporalmente no disponible.', claimError?.code === '23505' ? 409 : 503);
+  let cv_path: string | null = null, cv_nombre: string | null = null, cv_mime: string | null = null;
   if (cvFile instanceof File) {
     const bytes = new Uint8Array(await cvFile.arrayBuffer());
-    const ext = cvFile.type === 'application/pdf' ? 'pdf' : (cvFile.name.split('.').pop() || 'txt');
-    cv_path = `${id}.${ext}`; cv_nombre = cvFile.name; cv_mime = cvFile.type;
-    await admin.storage.from('reclu-cvs').upload(cv_path, new Blob([bytes], { type: cvFile.type }), { contentType: cvFile.type, upsert: true });
-    cvEval = cvFile.type === 'application/pdf' ? { kind: 'pdf', base64: encodeBase64(bytes) } : { kind: 'texto', texto: new TextDecoder().decode(bytes) };
-  } else { cv_texto = cvTexto; cvEval = { kind: 'texto', texto: cvTexto }; }
-  const respuestas: any[] = [];
-  for (const { idx, file } of audios) {
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    const path = `${id}/${idx}.${audioExt(file.type)}`;
-    await admin.storage.from('reclu-audios').upload(path, new Blob([bytes], { type: file.type }), { contentType: file.type, upsert: true });
-    const tx = await transcribe(bytes, `p${idx}.${audioExt(file.type)}`, file.type);
-    respuestas[idx] = { pregunta: preguntas[idx] || `Pregunta ${idx+1}`, transcripcion: tx, audio_path: path };
+    if (cvFile.type === 'application/pdf') must(new TextDecoder().decode(bytes.slice(0,5)) === '%PDF-', 'El archivo no es un PDF.');
+    else must(new TextDecoder().decode(bytes).length <= LIMITS.text, 'Curriculum demasiado largo.');
+    cv_path = `${id}.${cvFile.type === 'application/pdf' ? 'pdf' : 'txt'}`; cv_nombre = cvFile.name.slice(0,200); cv_mime = cvFile.type;
+    const { error } = await admin.storage.from('reclu-cvs').upload(cv_path, cvFile, { contentType: cvFile.type, upsert: false });
+    must(!error, 'No se pudo guardar el curriculum.', 503);
   }
-  preguntas.forEach((p, i) => { if (!respuestas[i]) respuestas[i] = { pregunta: p, transcripcion: '', audio_path: null }; });
-  const evaluacion = await evaluate(respuestas, puesto, cvEval);
-  const transcripcion = respuestas.map((r, i) => `[P${i+1}] ${r.pregunta}\n${r.transcripcion}`).join('\n\n');
-  await admin.from('reclu_candidatos').insert({ id, puesto_id, puesto_titulo: puesto.titulo, nombre: candidato, whatsapp, whatsapp_norm, correo, ubicacion, cv_path, cv_nombre, cv_mime, cv_texto, respuestas, transcripcion, evaluacion });
-  try { await enviarCorreoConfirmacion(c, correo, candidato, puesto.titulo); } catch (_) { /* el email no debe frenar el envio */ }
-  try { await notificarWhatsApp(c, candidato, ubicacion, puesto.titulo, evaluacion, id, puesto_id); } catch (_) { /* la notif no debe frenar el envio */ }
-  return j({ ok: true });
+  const respuestas: any[] = preguntas.map(p => ({ pregunta: p, transcripcion: '', audio_path: null }));
+  for (const { idx, file } of audios) {
+    const path = `${id}/${idx}.${audioExt(file.type)}`;
+    const { error } = await admin.storage.from('reclu-audios').upload(path, file, { contentType: file.type, upsert: false });
+    must(!error, 'No se pudo guardar una grabación.', 503);
+    respuestas[idx].audio_path = path;
+  }
+  const { error } = await admin.from('reclu_candidatos').insert({ id, puesto_id, puesto_titulo: puesto.titulo, nombre: candidato, whatsapp, whatsapp_norm: whatsapp, correo, ubicacion, cv_path, cv_nombre, cv_mime, cv_texto: cvTexto || null, respuestas, transcripcion: '', evaluacion: null });
+  must(!error, 'No se pudo guardar la candidatura. Contacta al reclutador.', 503);
+  // Public submissions never call Anthropic, OpenAI, Resend or the WhatsApp bot.
+  return j({ ok: true, pendiente: true });
 }
 
 async function listCandidatos(url: URL) {
@@ -226,17 +261,44 @@ async function listCandidatos(url: URL) {
   return j(out);
 }
 
-async function reevaluar(url: URL) {
+async function reevaluar(url: URL, user: string) {
+  must(Deno.env.get('RECLU_AI_ENABLED') === 'true', 'Evaluaciones pausadas por seguridad.', 503);
   const id = url.searchParams.get('id');
-  const { data: c } = await admin.from('reclu_candidatos').select('*').eq('id', id).single();
-  if (!c) return j({ error: 'No encontrado' }, 404);
-  const { data: puesto } = await admin.from('reclu_puestos').select('*').eq('id', c.puesto_id).single();
+  const { data: c, error } = await admin.from('reclu_candidatos').select('*').eq('id', id).single();
+  must(!error && c, 'No encontrado.', 404);
+  const { data: puesto, error: pe } = await admin.from('reclu_puestos').select('*').eq('id', c.puesto_id).single();
+  must(!pe && puesto, 'Puesto no encontrado.', 404);
   let cvEval: any = null;
-  if (c.cv_path) { const { data: blob } = await admin.storage.from('reclu-cvs').download(c.cv_path); if (blob) { const bytes = new Uint8Array(await blob.arrayBuffer()); cvEval = c.cv_mime === 'application/pdf' ? { kind: 'pdf', base64: encodeBase64(bytes) } : { kind: 'texto', texto: new TextDecoder().decode(bytes) }; } }
-  else if (c.cv_texto) cvEval = { kind: 'texto', texto: c.cv_texto };
-  const evaluacion = await evaluate(c.respuestas || [], puesto || { instrucciones: '' }, cvEval);
-  await admin.from('reclu_candidatos').update({ evaluacion }).eq('id', id);
-  return j({ ok: true });
+  if (c.cv_path) {
+    const { data: blob, error: be } = await admin.storage.from('reclu-cvs').download(c.cv_path);
+    must(!be && blob && blob.size <= LIMITS.cv, 'Curriculum no disponible o demasiado grande.');
+    const bytes = new Uint8Array(await blob!.arrayBuffer());
+    cvEval = c.cv_mime === 'application/pdf' ? { kind: 'pdf', base64: encodeBase64(bytes) } : { kind: 'texto', texto: new TextDecoder().decode(bytes) };
+  } else if (c.cv_texto) cvEval = { kind: 'texto', texto: c.cv_texto };
+  const fingerprint = await digest(JSON.stringify({ id, model: EVAL_MODEL_DEFAULT, instrucciones: puesto.instrucciones, respuestas: (c.respuestas || []).map((r: any) => [r.pregunta,r.audio_path]), cv: cvEval }));
+  const job = await reserve(String(id), user, fingerprint);
+  try {
+    const respuestas = c.respuestas || [];
+    must(respuestas.length <= LIMITS.questions, 'Demasiadas respuestas.');
+    for (let i = 0; i < respuestas.length; i++) if (respuestas[i].audio_path && !respuestas[i].transcripcion) {
+      const { data: blob, error: be } = await admin.storage.from('reclu-audios').download(respuestas[i].audio_path);
+      must(!be && blob && blob.size <= LIMITS.audio, 'Grabación no disponible o demasiado grande.');
+      respuestas[i].transcripcion = await transcribe(new Uint8Array(await blob!.arrayBuffer()), `p${i}.${audioExt(blob!.type)}`, blob!.type, job);
+      must(respuestas[i].transcripcion.length <= LIMITS.text, 'Transcripción demasiado larga.');
+      const { error: saveError } = await admin.from('reclu_candidatos').update({ respuestas }).eq('id', id);
+      must(!saveError, 'No se pudo guardar la transcripción.', 503);
+    }
+    const evaluacion = await evaluate(respuestas, puesto, cvEval, job);
+    const transcripcion = respuestas.map((r: any, i: number) => `[P${i+1}] ${r.pregunta}\n${r.transcripcion}`).join('\n\n');
+    const { error: saveError } = await admin.from('reclu_candidatos').update({ evaluacion, respuestas, transcripcion }).eq('id', id);
+    must(!saveError, 'No se pudo guardar la evaluación.', 503);
+    const { error: finishError } = await admin.from('reclu_ai_jobs').update({ status: 'completed', completed_at: new Date().toISOString() }).eq('id',job);
+    must(!finishError, 'No se pudo cerrar el registro de evaluación.', 503);
+    return j({ ok: true });
+  } catch (e) {
+    await admin.from('reclu_ai_jobs').update({ status: 'failed', completed_at: new Date().toISOString() }).eq('id',job);
+    throw e;
+  }
 }
 
 async function borrar(url: URL) {
@@ -252,26 +314,31 @@ async function borrar(url: URL) {
 }
 
 Deno.serve(async (req: Request) => {
+  if (req.headers.get('origin') && req.headers.get('origin') !== 'https://bettercallcenters.github.io') return j({ error: 'Origen no autorizado.' }, 403);
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS });
   const url = new URL(req.url);
   const action = url.searchParams.get('action') || 'config';
   const method = req.method;
   try {
+    if (method === 'POST') req = await boundedRequest(req, action === 'aplicar' ? LIMITS.body : 65536);
     const c = await cfg();
-    if (action === 'config') return j({ openai: !!c.openai_key, anthropic: !!c.anthropic_key, pass: !!(c.recruiter_password || c.totp_secret), email: !!(c.resend_key && c.email_from), whatsapp: !!(c.callmebot_phone && c.callmebot_key) });
+    if (action === 'config') return j({ login: 'email' });
     if (action === 'puesto' && method === 'GET') { const id = url.searchParams.get('id'); const { data } = await admin.from('reclu_puestos').select('id,titulo,descripcion,preguntas,activo').eq('id', id).single(); return j(data || {}); }
     if (action === 'aplicar' && method === 'POST') return await aplicar(req);
-    if (action === 'visto' && method === 'POST') return await vista(req);
-    if (action === 'login' && method === 'POST') { const b = await req.json().catch(() => ({})); const code = String((b as any).code || '').trim(); if (!(await validCode(c, code))) return j({ error: 'Codigo invalido' }, 401); const token = crypto.randomUUID(); const expira = new Date(Date.now() + 8 * 3600 * 1000).toISOString(); await admin.from('reclu_sesiones').insert({ token, expira }); await admin.from('reclu_sesiones').delete().lt('expira', new Date().toISOString()); return j({ token, expira }); }
-    const _tok = req.headers.get('x-reclu-token') || '';
-    if (!(_tok && c.panel_token && _tok === c.panel_token) && !(await sesionValida(_tok))) return j({ error: 'No autorizado' }, 401);
+    if (action === 'login' && method === 'POST') return await login(req);
+    if (action === 'verificar' && method === 'POST') return await login(req, true);
+    const user = await actor(req); // Legacy panel tokens and shared-code sessions are never accepted.
     if (action === 'puestos' && method === 'GET') { const { data } = await admin.from('reclu_puestos').select('*').order('created_at', { ascending: true }); return j(data || []); }
     if (action === 'guardar_puesto' && method === 'POST') { const b = await req.json(); if (b.id) { const { data } = await admin.from('reclu_puestos').update({ titulo: b.titulo, descripcion: b.descripcion ?? '', instrucciones: b.instrucciones, preguntas: b.preguntas, activo: b.activo ?? true }).eq('id', b.id).select().single(); return j(data); } const { data } = await admin.from('reclu_puestos').insert({ titulo: b.titulo, descripcion: b.descripcion ?? '', instrucciones: b.instrucciones, preguntas: b.preguntas }).select().single(); return j(data); }
     if (action === 'borrar_puesto' && method === 'POST') { await admin.from('reclu_puestos').delete().eq('id', url.searchParams.get('id')); return j({ ok: true }); }
     if (action === 'estado' && method === 'POST') { const b = await req.json().catch(() => ({})); const id = url.searchParams.get('id'); const est = String((b as any).estado || '').trim(); if (!['nuevo','visto','contactado'].includes(est)) return j({ error: 'estado invalido' }, 400); await admin.from('reclu_candidatos').update({ estado: est }).eq('id', id); return j({ ok: true }); }
     if (action === 'candidatos' && method === 'GET') return await listCandidatos(url);
-    if (action === 'reevaluar' && method === 'POST') return await reevaluar(url);
+    if (action === 'reevaluar' && method === 'POST') return await reevaluar(url, user);
     if (action === 'borrar' && method === 'POST') return await borrar(url);
     return j({ error: 'Accion no encontrada' }, 404);
-  } catch (e) { return j({ error: String((e as Error)?.message || e) }, 500); }
+  } catch (e) {
+    if (e instanceof HttpError) return j({ error: e.message }, e.status);
+    console.error(JSON.stringify({ service: 'reclu', action, error: 'internal_failure' }));
+    return j({ error: 'No se pudo completar la operación.' }, 500);
+  }
 });
