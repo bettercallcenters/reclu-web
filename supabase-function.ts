@@ -17,7 +17,7 @@ async function cfg() {
   }
   return CFG!;
 }
-const EVAL_MODEL_DEFAULT = 'claude-opus-4-8';
+const GEMINI_MODEL = Deno.env.get('RECLU_GEMINI_MODEL') || 'gemini-2.5-flash';
 const esc = (s: string) => String(s || '').replace(/[<>&]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' }[c]!));
 
 const CORS = { 'access-control-allow-origin': 'https://bettercallcenters.github.io', 'vary': 'Origin', 'access-control-allow-headers': 'content-type, authorization', 'access-control-allow-methods': 'GET, POST, OPTIONS' };
@@ -61,11 +61,10 @@ async function login(req: Request, verify = false) {
     body: JSON.stringify({ from: c.email_from, to: address, subject: 'Tu código para el panel de reclutamiento', text: `Tu código de acceso: ${data.properties!.email_otp}. Si no lo solicitaste, ignora este correo.` }), signal: AbortSignal.timeout(15000) });
   must(r.ok, 'No se pudo enviar el código.', 503); return j({ ok: true });
 }
-async function reserve(id: string, user: string, fingerprint: string) {
-  await rate('ai-user-' + user, 10, 86400);
-  const { data, error } = await admin.rpc('reclu_ai_reserve', { p_service: 'reclu', p_operation: 'evaluation', p_dedupe: fingerprint, p_actor: user, p_subject: id, p_model: EVAL_MODEL_DEFAULT });
-  if (error) throw new HttpError(error.message.includes('AI_DUPLICATE') ? 409 : 429, 'Evaluación pausada, repetida o límite alcanzado.');
-  return String(data);
+async function startJob(subject: string, actor: string) {
+  const { data, error } = await admin.from('reclu_ai_jobs').insert({ service: 'reclu', operation: 'evaluation', dedupe: crypto.randomUUID(), actor, subject, model: GEMINI_MODEL, status: 'reserved' }).select('id').single();
+  if (error) throw new HttpError(503, 'No se pudo iniciar la evaluación.');
+  return String(data!.id);
 }
 async function auditCall(job: string, provider: string, operation: string, model: string, r: Response, usage: unknown) {
   const { error } = await admin.from('reclu_ai_calls').insert({ job_id: job, provider, operation, model, request_id: r.headers.get('request-id') || r.headers.get('x-request-id'), status: r.status, usage });
@@ -73,66 +72,67 @@ async function auditCall(job: string, provider: string, operation: string, model
   must(!error, 'No se pudo guardar el registro de consumo.', 503);
 }
 
-const s5 = { type: 'integer', enum: [1, 2, 3, 4, 5] };
-const crit = () => ({ type: 'object', additionalProperties: false, properties: { puntuacion: s5, comentario: { type: 'string' } }, required: ['puntuacion', 'comentario'] });
-const SCHEMA = {
-  type: 'object', additionalProperties: false,
+const gc = { type: 'OBJECT', properties: { puntuacion: { type: 'INTEGER' }, comentario: { type: 'STRING' } }, required: ['puntuacion', 'comentario'] };
+const GEMINI_SCHEMA = {
+  type: 'OBJECT',
   properties: {
-    idioma_detectado: { type: 'string' },
-    puntuacion_general: { type: 'integer', enum: [1,2,3,4,5,6,7,8,9,10] },
-    recomendacion: { type: 'string', enum: ['Avanzar','Dudoso','No avanzar'] },
-    resumen: { type: 'string' },
-    criterios: { type: 'object', additionalProperties: false, properties: { experiencia: crit(), carisma: crit(), comunicacion: crit() }, required: ['experiencia','carisma','comunicacion'] },
-    preguntas: { type: 'array', items: { type: 'object', additionalProperties: false, properties: { pregunta: { type: 'string' }, respondio: { type: 'boolean' }, evaluacion: { type: 'string' }, puntuacion: s5 }, required: ['pregunta','respondio','evaluacion','puntuacion'] } },
-    fortalezas: { type: 'array', items: { type: 'string' } },
-    preocupaciones: { type: 'array', items: { type: 'string' } },
-    banderas_rojas: { type: 'array', items: { type: 'string' } },
+    idioma_detectado: { type: 'STRING' },
+    puntuacion_general: { type: 'INTEGER' },
+    recomendacion: { type: 'STRING', enum: ['Avanzar', 'Dudoso', 'No avanzar'] },
+    resumen: { type: 'STRING' },
+    criterios: { type: 'OBJECT', properties: { experiencia: gc, carisma: gc, comunicacion: gc }, required: ['experiencia', 'carisma', 'comunicacion'] },
+    preguntas: { type: 'ARRAY', items: { type: 'OBJECT', properties: { pregunta: { type: 'STRING' }, respondio: { type: 'BOOLEAN' }, evaluacion: { type: 'STRING' }, puntuacion: { type: 'INTEGER' } }, required: ['pregunta', 'respondio', 'evaluacion', 'puntuacion'] } },
+    fortalezas: { type: 'ARRAY', items: { type: 'STRING' } },
+    preocupaciones: { type: 'ARRAY', items: { type: 'STRING' } },
+    banderas_rojas: { type: 'ARRAY', items: { type: 'STRING' } },
   },
-  required: ['idioma_detectado','puntuacion_general','recomendacion','resumen','criterios','preguntas','fortalezas','preocupaciones','banderas_rojas'],
+  required: ['idioma_detectado', 'puntuacion_general', 'recomendacion', 'resumen', 'criterios', 'preguntas', 'fortalezas', 'preocupaciones', 'banderas_rojas'],
 };
 
-async function transcribe(bytes: Uint8Array, filename: string, mime: string, job: string) {
-  const key = Deno.env.get('RECLU_OPENAI_API_KEY');
-  if (!key) throw new Error('Falta openai_key en reclu_config');
-  const fd = new FormData();
-  fd.append('file', new Blob([new Uint8Array(bytes).buffer], { type: mime || 'application/octet-stream' }), filename);
-  fd.append('model', 'whisper-1');
-  fd.append('response_format', 'json');
-  const r = await fetch('https://api.openai.com/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: `Bearer ${key}` }, body: fd, signal: AbortSignal.timeout(90000) });
+async function geminiCall(parts: any[], schema: any | null, operation: string, job: string) {
+  const key = Deno.env.get('RECLU_GEMINI_API_KEY');
+  if (!key) throw new Error('Falta RECLU_GEMINI_API_KEY');
+  const generationConfig: any = { maxOutputTokens: 8192, temperature: 0.2, thinkingConfig: { thinkingBudget: 0 } };
+  if (schema) { generationConfig.responseMimeType = 'application/json'; generationConfig.responseSchema = schema; }
+  const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`, {
+    signal: AbortSignal.timeout(90000),
+    method: 'POST',
+    headers: { 'x-goog-api-key': key, 'content-type': 'application/json' },
+    body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig }),
+  });
   const data = await r.json().catch(() => ({}));
-  await auditCall(job, 'openai', 'transcription', 'whisper-1', r, data.usage || {});
-  must(r.ok, 'No se pudo transcribir la grabación.', 502);
-  return data.text || '';
+  await auditCall(job, 'google', operation, GEMINI_MODEL, r, data.usageMetadata || {});
+  must(r.ok, 'No se pudo completar la operación de IA.', 502);
+  if (data.promptFeedback?.blockReason) throw new HttpError(502, 'La IA bloqueó el contenido.');
+  const cand = (data.candidates || [])[0];
+  const text = (cand?.content?.parts || []).map((p: any) => p.text || '').join('');
+  return text;
+}
+
+async function transcribe(bytes: Uint8Array, mime: string, job: string) {
+  const parts = [
+    { inlineData: { mimeType: (mime && mime.startsWith('audio/')) ? mime : 'audio/webm', data: encodeBase64(bytes) } },
+    { text: 'Transcribe este audio palabra por palabra, en el mismo idioma en que habla la persona. Devuelve SOLO la transcripción, sin comentarios ni encabezados. Si no hay voz, devuelve una cadena vacía.' },
+  ];
+  const text = await geminiCall(parts, null, 'transcription', job);
+  return (text || '').trim();
 }
 
 async function evaluate(respuestas: any[], puesto: any, cv: any, job: string) {
-  const c = await cfg();
-  const key = Deno.env.get('RECLU_ANTHROPIC_API_KEY');
-  if (!key) throw new Error('Falta anthropic_key en reclu_config');
-  const model = EVAL_MODEL_DEFAULT; // Explicit allowlist: configuration cannot select another model.
-  const system = 'Eres un reclutador experto que evalua candidatos para un centro de llamadas bilingue. Recibes: (1) que buscamos, (2) el CURRICULUM del candidato, y (3) cada PREGUNTA con la transcripcion del audio en que la respondio. Los dos criterios de mayor peso son EXPERIENCIA (respaldala con el curriculum y el audio) y CARISMA (energia, calidez y actitud de servicio). Evalua de forma justa, concreta y honesta, SIEMPRE en espanol. Si una respuesta esta vacia, marca respondio=false. No inventes nada.';
+  const sistema = 'Eres un reclutador experto para un centro de llamadas bilingue (ventas y atencion por telefono y WhatsApp). Evalua a cada candidato con: (1) QUE BUSCAMOS para el puesto, (2) su CURRICULUM, y (3) la transcripcion de los audios donde responde cada pregunta. Califica honesto, en espanol, sin inventar nada. Pondera sobre todo EXPERIENCIA real y comprobable: que respalde y RAZONE sus conclusiones con ejemplos concretos, no solo afirmaciones; y CARISMA: energia, calidez, actitud de servicio y como conecta con la gente. En COMUNICACION evalua COMO HABLA: claridad, fluidez, como ordena y conecta sus ideas, y si argumenta en vez de solo contestar. Toma en cuenta si tiene condiciones para trabajo remoto (internet estable, equipo, lugar sin ruido); si hay senales de mal internet o mal equipo, anotalo en preocupaciones o banderas_rojas. Si una respuesta esta vacia marca respondio=false. "puntuacion_general" va de 1 a 10; cada "puntuacion" de criterio y de pregunta va de 1 a 5.';
   const bloque = respuestas.map((r, i) => `PREGUNTA ${i+1}: ${r.pregunta}\nRESPUESTA (audio transcrito): """${(r.transcripcion||'').trim() || '(sin respuesta)'}"""`).join('\n\n');
-  let prompt = `QUE BUSCAMOS:\n${puesto?.instrucciones || ''}\n\n`;
+  let prompt = `${sistema}\n\nQUE BUSCAMOS:\n${puesto?.instrucciones || ''}\n\n`;
   if (cv?.kind === 'texto' && cv.texto?.trim()) prompt += `CURRICULUM (pegado):\n"""\n${cv.texto}\n"""\n\n`;
   else if (cv?.kind === 'pdf') prompt += 'El curriculum va adjunto como PDF en este mensaje.\n\n';
   else prompt += '(Sin curriculum; evalua la experiencia solo con las respuestas.)\n\n';
-  prompt += `RESPUESTAS DEL CANDIDATO:\n\n${bloque}\n\nDevuelve la ficha estructurada. En "preguntas" incluye una entrada por cada pregunta, en el mismo orden.`;
-  const content = cv?.kind === 'pdf'
-    ? [{ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: cv.base64 } }, { type: 'text', text: prompt }]
-    : prompt;
+  prompt += `RESPUESTAS DEL CANDIDATO:\n\n${bloque}\n\nDevuelve la ficha estructurada en JSON. En "preguntas" incluye una entrada por cada pregunta, en el mismo orden.`;
   must(prompt.length <= 50000, 'El contenido es demasiado extenso.');
-  const r = await fetch('https://api.anthropic.com/v1/messages', {
-    signal: AbortSignal.timeout(90000),
-    method: 'POST',
-    headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
-    body: JSON.stringify({ model, max_tokens: 4000, thinking: { type: 'adaptive' }, output_config: { format: { type: 'json_schema', schema: SCHEMA } }, system, messages: [{ role: 'user', content }] }),
-  });
-  const data = await r.json().catch(() => ({}));
-  await auditCall(job, 'anthropic', 'evaluation', model, r, data.usage || {});
-  must(r.ok, 'No se pudo completar la evaluación.', 502);
-  const tb = (data.content || []).find((b: any) => b.type === 'text');
-  if (!tb) throw new Error('La evaluacion no devolvio texto');
-  return JSON.parse(tb.text);
+  const parts: any[] = [];
+  if (cv?.kind === 'pdf') parts.push({ inlineData: { mimeType: 'application/pdf', data: cv.base64 } });
+  parts.push({ text: prompt });
+  const text = await geminiCall(parts, GEMINI_SCHEMA, 'evaluation', job);
+  if (!text) throw new Error('La evaluacion no devolvio texto');
+  return JSON.parse(text);
 }
 
 async function enviarCorreoConfirmacion(c: Record<string, string>, correo: string, candidato: string, puestoTitulo: string) {
@@ -237,7 +237,10 @@ async function aplicar(req: Request) {
   }
   const { error } = await admin.from('reclu_candidatos').insert({ id, puesto_id, puesto_titulo: puesto.titulo, nombre: candidato, whatsapp, whatsapp_norm: whatsapp, correo, ubicacion, cv_path, cv_nombre, cv_mime, cv_texto: cvTexto || null, respuestas, transcripcion: '', evaluacion: null });
   must(!error, 'No se pudo guardar la candidatura. Contacta al reclutador.', 503);
-  // Public submissions never call Anthropic, OpenAI, Resend or the WhatsApp bot.
+  // La solicitud pública responde de inmediato; la evaluación corre en segundo plano y nunca bloquea el envío.
+  if (Deno.env.get('RECLU_AI_ENABLED') === 'true') {
+    try { (globalThis as any).EdgeRuntime?.waitUntil(evaluarCandidato(id, 'auto', {}).catch((e: any) => console.error(JSON.stringify({ service: 'reclu', autoeval: id, error: e?.message })))); } catch { /* el envío nunca falla por la IA */ }
+  }
   return j({ ok: true, pendiente: true });
 }
 
@@ -277,44 +280,50 @@ async function listCandidatos(url: URL) {
   return j(out);
 }
 
-async function reevaluar(url: URL, user: string) {
-  must(Deno.env.get('RECLU_AI_ENABLED') === 'true', 'Evaluaciones pausadas por seguridad.', 503);
-  const id = url.searchParams.get('id');
+async function evaluarCandidato(id: string, actor: string, opts: { force?: boolean } = {}) {
   const { data: c, error } = await admin.from('reclu_candidatos').select('*').eq('id', id).single();
-  must(!error && c, 'No encontrado.', 404);
+  if (error || !c) return { ok: false, reason: 'no_encontrado' };
+  if (c.evaluacion && !opts.force) return { ok: true, skipped: true };
   const { data: puesto, error: pe } = await admin.from('reclu_puestos').select('*').eq('id', c.puesto_id).single();
-  must(!pe && puesto, 'Puesto no encontrado.', 404);
+  if (pe || !puesto) return { ok: false, reason: 'sin_puesto' };
   let cvEval: any = null;
   if (c.cv_path) {
     const { data: blob, error: be } = await admin.storage.from('reclu-cvs').download(c.cv_path);
-    must(!be && blob && blob.size <= LIMITS.cv, 'Curriculum no disponible o demasiado grande.');
-    const bytes = new Uint8Array(await blob!.arrayBuffer());
-    cvEval = c.cv_mime === 'application/pdf' ? { kind: 'pdf', base64: encodeBase64(bytes) } : { kind: 'texto', texto: new TextDecoder().decode(bytes) };
+    if (!be && blob && blob.size <= LIMITS.cv) {
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      cvEval = c.cv_mime === 'application/pdf' ? { kind: 'pdf', base64: encodeBase64(bytes) } : { kind: 'texto', texto: new TextDecoder().decode(bytes) };
+    }
   } else if (c.cv_texto) cvEval = { kind: 'texto', texto: c.cv_texto };
-  const fingerprint = await digest(JSON.stringify({ id, model: EVAL_MODEL_DEFAULT, instrucciones: puesto.instrucciones, respuestas: (c.respuestas || []).map((r: any) => [r.pregunta,r.audio_path]), cv: cvEval }));
-  const job = await reserve(String(id), user, fingerprint);
+  const job = await startJob(id, actor);
   try {
     const respuestas = c.respuestas || [];
     must(respuestas.length <= LIMITS.questions, 'Demasiadas respuestas.');
-    for (let i = 0; i < respuestas.length; i++) if (respuestas[i].audio_path && !respuestas[i].transcripcion) {
-      const { data: blob, error: be } = await admin.storage.from('reclu-audios').download(respuestas[i].audio_path);
-      must(!be && blob && blob.size <= LIMITS.audio, 'Grabación no disponible o demasiado grande.');
-      respuestas[i].transcripcion = await transcribe(new Uint8Array(await blob!.arrayBuffer()), `p${i}.${audioExt(blob!.type)}`, blob!.type, job);
-      must(respuestas[i].transcripcion.length <= LIMITS.text, 'Transcripción demasiado larga.');
-      const { error: saveError } = await admin.from('reclu_candidatos').update({ respuestas }).eq('id', id);
-      must(!saveError, 'No se pudo guardar la transcripción.', 503);
-    }
+    // Transcribe todos los audios en paralelo (mucho mas rapido que uno por uno).
+    await Promise.all(respuestas.map(async (r: any) => {
+      if (!r.audio_path || r.transcripcion) return;
+      const { data: blob, error: be } = await admin.storage.from('reclu-audios').download(r.audio_path);
+      if (be || !blob || blob.size > LIMITS.audio) return;
+      r.transcripcion = (await transcribe(new Uint8Array(await blob.arrayBuffer()), blob.type, job)).slice(0, LIMITS.text);
+    }));
+    await admin.from('reclu_candidatos').update({ respuestas }).eq('id', id);
     const evaluacion = await evaluate(respuestas, puesto, cvEval, job);
     const transcripcion = respuestas.map((r: any, i: number) => `[P${i+1}] ${r.pregunta}\n${r.transcripcion}`).join('\n\n');
     const { error: saveError } = await admin.from('reclu_candidatos').update({ evaluacion, respuestas, transcripcion }).eq('id', id);
     must(!saveError, 'No se pudo guardar la evaluación.', 503);
-    const { error: finishError } = await admin.from('reclu_ai_jobs').update({ status: 'completed', completed_at: new Date().toISOString() }).eq('id',job);
-    must(!finishError, 'No se pudo cerrar el registro de evaluación.', 503);
-    return j({ ok: true });
+    await admin.from('reclu_ai_jobs').update({ status: 'completed', completed_at: new Date().toISOString() }).eq('id', job);
+    return { ok: true };
   } catch (e) {
-    await admin.from('reclu_ai_jobs').update({ status: 'failed', completed_at: new Date().toISOString() }).eq('id',job);
+    await admin.from('reclu_ai_jobs').update({ status: 'failed', completed_at: new Date().toISOString() }).eq('id', job);
     throw e;
   }
+}
+
+async function reevaluar(url: URL, user: string) {
+  must(Deno.env.get('RECLU_AI_ENABLED') === 'true', 'Evaluaciones pausadas por seguridad.', 503);
+  const id = url.searchParams.get('id');
+  must(!!id, 'Falta id.', 400);
+  await rate('ai-user-' + user, 300, 86400);
+  return j(await evaluarCandidato(String(id), user, { force: true }));
 }
 
 async function borrar(url: URL) {
