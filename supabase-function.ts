@@ -85,6 +85,7 @@ const GEMINI_SCHEMA = {
     fortalezas: { type: 'ARRAY', items: { type: 'STRING' } },
     preocupaciones: { type: 'ARRAY', items: { type: 'STRING' } },
     banderas_rojas: { type: 'ARRAY', items: { type: 'STRING' } },
+    ingles: { type: 'OBJECT', properties: { nivel: { type: 'STRING', enum: ['Nativo/Fluido', 'Avanzado', 'Intermedio', 'Basico', 'No evaluable'] }, acento: { type: 'STRING', enum: ['Americano', 'Britanico', 'Neutro', 'Marcado local/africano', 'No evaluable'] }, comentario: { type: 'STRING' } }, required: ['nivel', 'acento', 'comentario'] },
   },
   required: ['idioma_detectado', 'puntuacion_general', 'recomendacion', 'resumen', 'criterios', 'preguntas', 'fortalezas', 'preocupaciones', 'banderas_rojas'],
 };
@@ -118,7 +119,7 @@ async function transcribe(bytes: Uint8Array, mime: string, job: string) {
   return (text || '').trim();
 }
 
-async function evaluate(respuestas: any[], puesto: any, cv: any, job: string) {
+async function evaluate(respuestas: any[], puesto: any, cv: any, job: string, audios: { mime: string; b64: string }[] = []) {
   const sistema = 'Eres un reclutador experto para un centro de llamadas bilingue (ventas y atencion por telefono y WhatsApp). Evalua a cada candidato con: (1) QUE BUSCAMOS para el puesto, (2) su CURRICULUM, y (3) la transcripcion de los audios donde responde cada pregunta. Califica honesto, en espanol, sin inventar nada. Pondera sobre todo EXPERIENCIA real y comprobable: que respalde y RAZONE sus conclusiones con ejemplos concretos, no solo afirmaciones; y CARISMA: energia, calidez, actitud de servicio y como conecta con la gente. En COMUNICACION evalua COMO HABLA: claridad, fluidez, como ordena y conecta sus ideas, y si argumenta en vez de solo contestar. Toma en cuenta si tiene condiciones para trabajo remoto (internet estable, equipo, lugar sin ruido); si hay senales de mal internet o mal equipo, anotalo en preocupaciones o banderas_rojas. Si una respuesta esta vacia marca respondio=false. "puntuacion_general" va de 1 a 10; cada "puntuacion" de criterio y de pregunta va de 1 a 5.';
   const bloque = respuestas.map((r, i) => `PREGUNTA ${i+1}: ${r.pregunta}\nRESPUESTA (audio transcrito): """${(r.transcripcion||'').trim() || '(sin respuesta)'}"""`).join('\n\n');
   let prompt = `${sistema}\n\nQUE BUSCAMOS:\n${puesto?.instrucciones || ''}\n\n`;
@@ -126,9 +127,11 @@ async function evaluate(respuestas: any[], puesto: any, cv: any, job: string) {
   else if (cv?.kind === 'pdf') prompt += 'El curriculum va adjunto como PDF en este mensaje.\n\n';
   else prompt += '(Sin curriculum; evalua la experiencia solo con las respuestas.)\n\n';
   prompt += `RESPUESTAS DEL CANDIDATO:\n\n${bloque}\n\nDevuelve la ficha estructurada en JSON. En "preguntas" incluye una entrada por cada pregunta, en el mismo orden.`;
+  if (audios.length) prompt += '\n\nADEMAS adjunto AUDIOS del candidato. ESCUCHALOS y evalua su INGLES hablado: para este puesto el INGLES FLUIDO y claro para clientes de EE.UU. es LO MAS IMPORTANTE. Llena el campo "ingles" con el nivel (Nativo/Fluido, Avanzado, Intermedio, Basico) y el estilo de acento (Americano, Britanico, Neutro o Marcado local/africano). EMPIEZA el "resumen" con una linea "INGLES: <nivel>, acento <estilo>." y luego el resto. Si el ingles no es fluido o el acento es muy marcado para un cliente de EE.UU., baja la puntuacion_general y ponlo en preocupaciones.';
   must(prompt.length <= 50000, 'El contenido es demasiado extenso.');
   const parts: any[] = [];
   if (cv?.kind === 'pdf') parts.push({ inlineData: { mimeType: 'application/pdf', data: cv.base64 } });
+  for (const a of audios) parts.push({ inlineData: { mimeType: a.mime, data: a.b64 } });
   parts.push({ text: prompt });
   const text = await geminiCall(parts, GEMINI_SCHEMA, 'evaluation', job);
   if (!text) throw new Error('La evaluacion no devolvio texto');
@@ -298,15 +301,20 @@ async function evaluarCandidato(id: string, actor: string, opts: { force?: boole
   try {
     const respuestas = c.respuestas || [];
     must(respuestas.length <= LIMITS.questions, 'Demasiadas respuestas.');
+    const evalAudio = String(puesto.instrucciones || '').includes('EVALUAR_INGLES_AUDIO');
+    const audios: { mime: string; b64: string }[] = [];
     // Transcribe todos los audios en paralelo (mucho mas rapido que uno por uno).
-    await Promise.all(respuestas.map(async (r: any) => {
-      if (!r.audio_path || r.transcripcion) return;
+    await Promise.all(respuestas.map(async (r: any, idx: number) => {
+      if (!r.audio_path) return;
+      if (r.transcripcion && !evalAudio) return;
       const { data: blob, error: be } = await admin.storage.from('reclu-audios').download(r.audio_path);
       if (be || !blob || blob.size > LIMITS.audio) return;
-      r.transcripcion = (await transcribe(new Uint8Array(await blob.arrayBuffer()), blob.type, job)).slice(0, LIMITS.text);
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      if (!r.transcripcion) r.transcripcion = (await transcribe(bytes, blob.type, job)).slice(0, LIMITS.text);
+      if (evalAudio && idx < 5) audios.push({ mime: (blob.type && blob.type.startsWith('audio/')) ? blob.type : 'audio/webm', b64: encodeBase64(bytes) });
     }));
     await admin.from('reclu_candidatos').update({ respuestas }).eq('id', id);
-    const evaluacion = await evaluate(respuestas, puesto, cvEval, job);
+    const evaluacion = await evaluate(respuestas, puesto, cvEval, job, audios);
     const transcripcion = respuestas.map((r: any, i: number) => `[P${i+1}] ${r.pregunta}\n${r.transcripcion}`).join('\n\n');
     const { error: saveError } = await admin.from('reclu_candidatos').update({ evaluacion, respuestas, transcripcion }).eq('id', id);
     must(!saveError, 'No se pudo guardar la evaluación.', 503);
