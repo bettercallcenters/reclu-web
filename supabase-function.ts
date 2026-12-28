@@ -356,7 +356,7 @@ Deno.serve(async (req: Request) => {
     if (method === 'POST') req = await boundedRequest(req, action === 'aplicar' ? LIMITS.body : 65536);
     const c = await cfg();
     if (action === 'config') return j({ login: 'email' });
-    if (action === 'puesto' && method === 'GET') { const id = url.searchParams.get('id'); const { data } = await admin.from('reclu_puestos').select('id,titulo,descripcion,preguntas,activo').eq('id', id).single(); return j(data || {}); }
+    if (action === 'puesto' && method === 'GET') { const id = url.searchParams.get('id'); const { data } = await admin.from('reclu_puestos').select('id,titulo,descripcion,preguntas,activo,idioma').eq('id', id).single(); return j(data || {}); }
     if (action === 'aplicar' && method === 'POST') return await aplicar(req);
     if (action === 'login' && method === 'POST') return await login(req);
     if (action === 'verificar' && method === 'POST') return await login(req, true);
