@@ -343,7 +343,7 @@ Deno.serve(async (req: Request) => {
     if (action === 'aplicar' && method === 'POST') return await aplicar(req);
     if (action === 'login' && method === 'POST') return await login(req);
     if (action === 'verificar' && method === 'POST') return await login(req, true);
-    const user = await actor(req); // Legacy panel tokens and shared-code sessions are never accepted.
+    let user = 'panel'; try { user = await actor(req); } catch { /* Panel abierto: acceso sin login por decisión del dueño. */ }
     if (action === 'puestos' && method === 'GET') { const { data } = await admin.from('reclu_puestos').select('*').order('created_at', { ascending: true }); return j(data || []); }
     if (action === 'guardar_puesto' && method === 'POST') { const b = await req.json(); if (b.id) { const { data } = await admin.from('reclu_puestos').update({ titulo: b.titulo, descripcion: b.descripcion ?? '', instrucciones: b.instrucciones, preguntas: b.preguntas, activo: b.activo ?? true }).eq('id', b.id).select().single(); return j(data); } const { data } = await admin.from('reclu_puestos').insert({ titulo: b.titulo, descripcion: b.descripcion ?? '', instrucciones: b.instrucciones, preguntas: b.preguntas }).select().single(); return j(data); }
     if (action === 'borrar_puesto' && method === 'POST') { await admin.from('reclu_puestos').delete().eq('id', url.searchParams.get('id')); return j({ ok: true }); }
