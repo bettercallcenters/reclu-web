@@ -176,18 +176,14 @@ async function notificarWhatsApp(c: Record<string, string>, nombre: string, ciud
 }
 
 async function vista(req: Request) {
-  const c = await cfg();
+  // Registra la apertura en silencio. El aviso a Hector va por un resumen
+  // horario (pg_cron -> reclu_resumen_aperturas_nigeria), no por cada apertura.
   let body: any = {};
   try { body = await req.json(); } catch { body = {}; }
   const puesto_id = String(body.puesto_id || '').trim();
   if (!puesto_id) return j({ ok: false });
   const ua = String(req.headers.get('user-agent') || '').slice(0, 300);
   await admin.from('reclu_vistas').insert({ puesto_id, user_agent: ua });
-  const { count } = await admin.from('reclu_vistas').select('id', { count: 'exact', head: true }).eq('puesto_id', puesto_id);
-  const { data: p } = await admin.from('reclu_puestos').select('titulo').eq('id', puesto_id).single();
-  const titulo = p?.titulo || 'puesto';
-  const texto = `\uD83D\uDC40 *Abrieron el link*\n\uD83D\uDCCB ${titulo}\n\uD83D\uDE4B Van *${count || 1}* aperturas en total\n\n_Es solo que lo abrieron; todavia no aplican._`;
-  try { await enviarAlertaBot(c, texto); } catch (_) { /* la alerta no debe frenar nada */ }
   return j({ ok: true });
 }
 
@@ -368,6 +364,7 @@ Deno.serve(async (req: Request) => {
     if (action === 'candidatos' && method === 'GET') return await listCandidatos(url);
     if (action === 'reevaluar' && method === 'POST') return await reevaluar(url, user);
     if (action === 'borrar' && method === 'POST') return await borrar(url);
+    if (action === 'visto' && method === 'POST') return await vista(req);
     return j({ error: 'Accion no encontrada' }, 404);
   } catch (e) {
     if (e instanceof HttpError) return j({ error: e.message }, e.status);
