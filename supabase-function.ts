@@ -22,6 +22,13 @@ const esc = (s: string) => String(s || '').replace(/[<>&]/g, (c) => ({ '<': '&lt
 
 const CORS = { 'access-control-allow-origin': 'https://bettercallcenters.github.io', 'vary': 'Origin', 'access-control-allow-headers': 'content-type, authorization', 'access-control-allow-methods': 'GET, POST, OPTIONS' };
 const j = (o: unknown, status = 200) => new Response(JSON.stringify(o), { status, headers: { 'content-type': 'application/json', ...CORS } });
+// Origenes permitidos: el panel/form en GitHub Pages y el espejo en Cloudflare Pages.
+const ALLOWED_ORIGINS = new Set(['https://bettercallcenters.github.io', 'https://reclu-web.pages.dev']);
+function withCors(res: Response, origin: string | null) {
+  res.headers.set('access-control-allow-origin', origin && ALLOWED_ORIGINS.has(origin) ? origin : 'https://bettercallcenters.github.io');
+  res.headers.set('vary', 'Origin');
+  return res;
+}
 
 const ALLOWED_EMAILS = Deno.env.get('RECLU_ALLOWED_EMAILS') || '';
 async function rate(scope: string, max: number, seconds: number) {
@@ -190,7 +197,7 @@ async function vista(req: Request) {
 function audioExt(mime: string) { return mime.includes('webm') ? 'webm' : mime.includes('ogg') ? 'ogg' : mime.includes('wav') ? 'wav' : (mime.includes('mp4') || mime.includes('m4a')) ? 'm4a' : mime.includes('mpeg') ? 'mp3' : 'webm'; }
 
 async function aplicar(req: Request) {
-  await rate('applications-global', 30, 3600);
+  await rate('applications-global', 300, 3600);
   const form = await req.formData();
   const candidato = shortText(form.get('candidato'), 150, 'Nombre');
   const whatsapp = phone(form.get('whatsapp')), correo = email(form.get('correo'));
@@ -343,12 +350,14 @@ async function borrar(url: URL) {
 }
 
 Deno.serve(async (req: Request) => {
-  if (req.headers.get('origin') && req.headers.get('origin') !== 'https://bettercallcenters.github.io') return j({ error: 'Origen no autorizado.' }, 403);
-  if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS });
+  const origin = req.headers.get('origin');
+  if (origin && !ALLOWED_ORIGINS.has(origin)) return j({ error: 'Origen no autorizado.' }, 403);
+  if (req.method === 'OPTIONS') return withCors(new Response('ok', { headers: CORS }), origin);
   const url = new URL(req.url);
   const action = url.searchParams.get('action') || 'config';
   const method = req.method;
-  try {
+  const res = await (async (): Promise<Response> => {
+   try {
     if (method === 'POST') req = await boundedRequest(req, action === 'aplicar' ? LIMITS.body : 65536);
     const c = await cfg();
     if (action === 'config') return j({ login: 'email' });
@@ -366,9 +375,11 @@ Deno.serve(async (req: Request) => {
     if (action === 'borrar' && method === 'POST') return await borrar(url);
     if (action === 'visto' && method === 'POST') return await vista(req);
     return j({ error: 'Accion no encontrada' }, 404);
-  } catch (e) {
+   } catch (e) {
     if (e instanceof HttpError) return j({ error: e.message }, e.status);
     console.error(JSON.stringify({ service: 'reclu', action, error: 'internal_failure' }));
     return j({ error: 'No se pudo completar la operación.' }, 500);
-  }
+   }
+  })();
+  return withCors(res, origin);
 });
