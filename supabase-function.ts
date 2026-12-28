@@ -6,8 +6,6 @@ const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
 const SERVICE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
 const admin = createClient(SUPABASE_URL, SERVICE_KEY, { auth: { persistSession: false, autoRefreshToken: false } });
 const PANEL_URL = 'https://bettercallcenters.github.io/reclu-web/';
-const APLICAR_URL = 'https://bettercallcenters.github.io/reclu-web/aplicar.html';
-const SELF_ORIGIN = (SUPABASE_URL || '').replace(/\/$/, '');
 
 let CFG: Record<string, string> | null = null;
 let cfgAt = 0;
@@ -174,19 +172,6 @@ async function notificarWhatsApp(c: Record<string, string>, nombre: string, ciud
   if (!okBot && c.callmebot_phone && c.callmebot_key) {
     const url = `https://api.callmebot.com/whatsapp.php?phone=${encodeURIComponent(c.callmebot_phone)}&text=${encodeURIComponent(texto)}&apikey=${encodeURIComponent(c.callmebot_key)}`;
     await fetch(url);
-  }
-}
-
-// Espejo del formulario: sirve aplicar.html desde el dominio de Supabase para
-// quien no pueda abrir github.io (bloqueos de red en algunas zonas). El servidor
-// si alcanza github.io; el candidato solo toca este dominio.
-async function servePagina() {
-  try {
-    const r = await fetch(APLICAR_URL, { signal: AbortSignal.timeout(15000) });
-    const html = await r.text();
-    return new Response(html, { status: r.ok ? 200 : 502, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=120' } });
-  } catch {
-    return new Response('<!doctype html><meta charset=utf-8><p>Intenta de nuevo en un momento.</p>', { status: 502, headers: { 'content-type': 'text/html; charset=utf-8' } });
   }
 }
 
@@ -358,8 +343,7 @@ async function borrar(url: URL) {
 }
 
 Deno.serve(async (req: Request) => {
-  const reqOrigin = req.headers.get('origin');
-  if (reqOrigin && reqOrigin !== 'https://bettercallcenters.github.io' && reqOrigin !== SELF_ORIGIN) return j({ error: 'Origen no autorizado.' }, 403);
+  if (req.headers.get('origin') && req.headers.get('origin') !== 'https://bettercallcenters.github.io') return j({ error: 'Origen no autorizado.' }, 403);
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS });
   const url = new URL(req.url);
   const action = url.searchParams.get('action') || 'config';
@@ -368,7 +352,6 @@ Deno.serve(async (req: Request) => {
     if (method === 'POST') req = await boundedRequest(req, action === 'aplicar' ? LIMITS.body : 65536);
     const c = await cfg();
     if (action === 'config') return j({ login: 'email' });
-    if (action === 'apply' && method === 'GET') return await servePagina();
     if (action === 'puesto' && method === 'GET') { const id = url.searchParams.get('id'); const { data } = await admin.from('reclu_puestos').select('id,titulo,descripcion,preguntas,activo,idioma').eq('id', id).single(); return j(data || {}); }
     if (action === 'aplicar' && method === 'POST') return await aplicar(req);
     if (action === 'login' && method === 'POST') return await login(req);
