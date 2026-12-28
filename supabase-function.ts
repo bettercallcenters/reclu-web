@@ -6,6 +6,8 @@ const SUPABASE_URL = Deno.env.get('SUPABASE_URL')!;
 const SERVICE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
 const admin = createClient(SUPABASE_URL, SERVICE_KEY, { auth: { persistSession: false, autoRefreshToken: false } });
 const PANEL_URL = 'https://bettercallcenters.github.io/reclu-web/';
+const APLICAR_URL = 'https://bettercallcenters.github.io/reclu-web/aplicar.html';
+const SELF_ORIGIN = (SUPABASE_URL || '').replace(/\/$/, '');
 
 let CFG: Record<string, string> | null = null;
 let cfgAt = 0;
@@ -93,7 +95,7 @@ const GEMINI_SCHEMA = {
 async function geminiCall(parts: any[], schema: any | null, operation: string, job: string) {
   const key = Deno.env.get('RECLU_GEMINI_API_KEY');
   if (!key) throw new Error('Falta RECLU_GEMINI_API_KEY');
-  const generationConfig: any = { maxOutputTokens: 8192, temperature: 0.2, thinkingConfig: { thinkingBudget: 0 } };
+  const generationConfig: any = { maxOutputTokens: operation === 'evaluation' ? 12000 : 8192, temperature: 0.2, thinkingConfig: { thinkingBudget: operation === 'evaluation' ? 4096 : 0 } };
   if (schema) { generationConfig.responseMimeType = 'application/json'; generationConfig.responseSchema = schema; }
   const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`, {
     signal: AbortSignal.timeout(90000),
@@ -127,7 +129,7 @@ async function evaluate(respuestas: any[], puesto: any, cv: any, job: string, au
   else if (cv?.kind === 'pdf') prompt += 'El curriculum va adjunto como PDF en este mensaje.\n\n';
   else prompt += '(Sin curriculum; evalua la experiencia solo con las respuestas.)\n\n';
   prompt += `RESPUESTAS DEL CANDIDATO:\n\n${bloque}\n\nDevuelve la ficha estructurada en JSON. En "preguntas" incluye una entrada por cada pregunta, en el mismo orden.`;
-  if (audios.length) prompt += '\n\nADEMAS adjunto AUDIOS del candidato. ESCUCHALOS y evalua su INGLES hablado: para este puesto lo MAS IMPORTANTE es un INGLES CLARO y FLUIDO que un cliente pueda entender bien por telefono. Llena el campo "ingles" con el nivel (Nativo/Fluido, Avanzado, Intermedio, Basico) y el estilo de acento (Americano, Britanico, Neutro o Marcado local/africano). EMPIEZA el "resumen" con una linea "INGLES: <nivel>, se entiende <bien/regular/mal> por telefono." y luego el resto. NO bajes la calificacion solo por un acento local si el ingles es claro y se entiende; SI el ingles no es claro o cuesta entenderlo por telefono, baja la puntuacion_general y ponlo en preocupaciones.';
+  if (audios.length) prompt += '\n\nADEMAS adjunto los AUDIOS REALES del candidato. Para este puesto el INGLES hablado es REQUISITO ELIMINATORIO: va a atender clientes por telefono.\nREGLA CLAVE: juzga el ingles SOLO escuchando los AUDIOS, NO por la transcripcion. La transcripcion esta autocorregida y suena mucho mas fluida y correcta de lo que la persona realmente habla; para juzgar el ingles, ignorala por completo y guiate solo por como SUENA en el audio.\nSE ESTRICTO Y HONESTO: "se entiende bien por telefono" significa que un cliente en EE.UU., en una llamada normal con algo de ruido, lo entenderia A LA PRIMERA sin pedir que repita. Si cuesta entender alguna frase, hay palabras mal pronunciadas, gramatica rota AL HABLAR, o tendrias que escuchar dos veces, eso es "regular" o "mal", NO "bien".\nNo castigues por el acento local en si; lo que importa es si se le ENTIENDE. Pero NO confundas "tiene experiencia y buen CV" con "habla buen ingles": son cosas distintas y un perfil excelente con mal ingles sigue siendo mal ingles.\nMUY IMPORTANTE: la IA tiende a SOBRECALIFICAR el ingles con acento porque ella misma lo entiende facil; un cliente real lo entiende MUCHO menos. Se CONSERVADOR: ante la duda, marca "regular". El estandar es un cliente comun de EE.UU., no una IA entrenada en mil acentos.\nANTES de calificar el ingles, en el campo "ingles"->"comentario" CITA entre comillas 1 o 2 frases textuales del audio que a un cliente le costaria entender; escribe "ninguna" SOLO si de verdad todo se entiende perfecto a la primera. Si logras citar aunque sea una frase dificil, entonces NO es "se entiende bien".\nLlena "ingles" con el nivel (Nativo/Fluido, Avanzado, Intermedio, Basico) y el acento (Americano, Britanico, Neutro o Marcado local/africano), juzgados por el audio.\nEMPIEZA el "resumen" con: "INGLES: <nivel>, se entiende <bien/regular/mal> por telefono." y di la verdad aunque el resto del perfil sea excelente.\nTOPE OBLIGATORIO: si el ingles hablado NO se entiende bien por telefono, la "puntuacion_general" NO puede pasar de 5 y la "recomendacion" NO puede ser "Avanzar", por mas experiencia o buen CV que tenga; anota el problema del ingles en "preocupaciones". En el criterio COMUNICACION califica como SUENA en el audio, no como se lee la transcripcion.';
   must(prompt.length <= 50000, 'El contenido es demasiado extenso.');
   const parts: any[] = [];
   if (cv?.kind === 'pdf') parts.push({ inlineData: { mimeType: 'application/pdf', data: cv.base64 } });
@@ -172,6 +174,19 @@ async function notificarWhatsApp(c: Record<string, string>, nombre: string, ciud
   if (!okBot && c.callmebot_phone && c.callmebot_key) {
     const url = `https://api.callmebot.com/whatsapp.php?phone=${encodeURIComponent(c.callmebot_phone)}&text=${encodeURIComponent(texto)}&apikey=${encodeURIComponent(c.callmebot_key)}`;
     await fetch(url);
+  }
+}
+
+// Espejo del formulario: sirve aplicar.html desde el dominio de Supabase para
+// quien no pueda abrir github.io (bloqueos de red en algunas zonas). El servidor
+// si alcanza github.io; el candidato solo toca este dominio.
+async function servePagina() {
+  try {
+    const r = await fetch(APLICAR_URL, { signal: AbortSignal.timeout(15000) });
+    const html = await r.text();
+    return new Response(html, { status: r.ok ? 200 : 502, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=120' } });
+  } catch {
+    return new Response('<!doctype html><meta charset=utf-8><p>Intenta de nuevo en un momento.</p>', { status: 502, headers: { 'content-type': 'text/html; charset=utf-8' } });
   }
 }
 
@@ -343,7 +358,8 @@ async function borrar(url: URL) {
 }
 
 Deno.serve(async (req: Request) => {
-  if (req.headers.get('origin') && req.headers.get('origin') !== 'https://bettercallcenters.github.io') return j({ error: 'Origen no autorizado.' }, 403);
+  const reqOrigin = req.headers.get('origin');
+  if (reqOrigin && reqOrigin !== 'https://bettercallcenters.github.io' && reqOrigin !== SELF_ORIGIN) return j({ error: 'Origen no autorizado.' }, 403);
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS });
   const url = new URL(req.url);
   const action = url.searchParams.get('action') || 'config';
@@ -352,6 +368,7 @@ Deno.serve(async (req: Request) => {
     if (method === 'POST') req = await boundedRequest(req, action === 'aplicar' ? LIMITS.body : 65536);
     const c = await cfg();
     if (action === 'config') return j({ login: 'email' });
+    if (action === 'apply' && method === 'GET') return await servePagina();
     if (action === 'puesto' && method === 'GET') { const id = url.searchParams.get('id'); const { data } = await admin.from('reclu_puestos').select('id,titulo,descripcion,preguntas,activo,idioma').eq('id', id).single(); return j(data || {}); }
     if (action === 'aplicar' && method === 'POST') return await aplicar(req);
     if (action === 'login' && method === 'POST') return await login(req);
