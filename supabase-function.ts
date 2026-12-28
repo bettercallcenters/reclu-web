@@ -241,23 +241,39 @@ async function aplicar(req: Request) {
   return j({ ok: true, pendiente: true });
 }
 
+// Sign many storage paths in batches (one request per 100) instead of one call per file.
+async function signMany(bucket: string, paths: string[], expires: number) {
+  const map = new Map<string, string>();
+  const uniq = [...new Set(paths.filter(Boolean))];
+  if (!uniq.length) return map;
+  const chunks: string[][] = [];
+  for (let i = 0; i < uniq.length; i += 100) chunks.push(uniq.slice(i, i + 100));
+  const results = await Promise.all(chunks.map((ch) => admin.storage.from(bucket).createSignedUrls(ch, expires)));
+  for (const { data } of results) for (const it of data || []) if (it?.path && it.signedUrl) map.set(it.path, it.signedUrl);
+  return map;
+}
+
 async function listCandidatos(url: URL) {
   const puesto_id = url.searchParams.get('puesto_id');
   let q = admin.from('reclu_candidatos').select('*').order('created_at', { ascending: false });
   if (puesto_id) q = q.eq('puesto_id', puesto_id);
   const { data } = await q;
-  const out: any[] = [];
-  for (const c of data || []) {
-    const respuestas: any[] = [];
-    for (const r of c.respuestas || []) {
-      let audioUrl: string | null = null;
-      if (r.audio_path) { const { data: s } = await admin.storage.from('reclu-audios').createSignedUrl(r.audio_path, 7200); audioUrl = s?.signedUrl || null; }
-      respuestas.push({ ...r, audioUrl });
-    }
-    let cvUrl: string | null = null;
-    if (c.cv_path) { const { data: s } = await admin.storage.from('reclu-cvs').createSignedUrl(c.cv_path, 7200); cvUrl = s?.signedUrl || null; }
-    out.push({ ...c, respuestas, cvUrl });
+  const rows = data || [];
+  const audioPaths: string[] = [], cvPaths: string[] = [];
+  for (const c of rows) {
+    for (const r of c.respuestas || []) if (r.audio_path) audioPaths.push(r.audio_path);
+    if (c.cv_path) cvPaths.push(c.cv_path);
   }
+  // One batched request per bucket replaces ~400 serial signed-URL calls on the big puesto.
+  const [audioMap, cvMap] = await Promise.all([
+    signMany('reclu-audios', audioPaths, 7200),
+    signMany('reclu-cvs', cvPaths, 7200),
+  ]);
+  const out = rows.map((c: any) => ({
+    ...c,
+    respuestas: (c.respuestas || []).map((r: any) => ({ ...r, audioUrl: r.audio_path ? (audioMap.get(r.audio_path) || null) : null })),
+    cvUrl: c.cv_path ? (cvMap.get(c.cv_path) || null) : null,
+  }));
   return j(out);
 }
 
