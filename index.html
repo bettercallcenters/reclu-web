@@ -46,9 +46,12 @@ function mensajeContacto(c){const p=puestos.find(x=>x.id===c.puesto_id);return p
 function critBox(l,c){return '<div class=kpi><div class=lbl>'+l+'</div>'+pips(c&&c.puntuacion||0,5)+'<div class=cmt>'+esc(c&&c.comentario)+'</div></div>';}
 function detalles(reg){const e=reg.evaluacion||{},c=e.criterios||{};const preg=(e.preguntas||[]).map((q,i)=>{const r=reg.respuestas&&reg.respuestas[i]||{};const au=r.audioUrl?'<audio controls preload=none src="'+r.audioUrl+'"></audio>':'';const tx=r.transcripcion?'<div class=qtx>'+esc(r.transcripcion)+'</div>':'';return '<div class=qitem><div class=row style=justify-content:space-between><b style=font-size:14px>'+esc(q.pregunta)+'</b>'+(q.respondio?pips(q.puntuacion,5):'<span class="tag red">No respondio</span>')+'</div>'+au+tx+'<div class=muted style=margin-top:6px>'+esc(q.evaluacion)+'</div></div>';}).join('');const tg=(a,cl)=>(a||[]).map(t=>'<span class="tag '+(cl||'')+'">'+esc(t)+'</span>').join('');const v=reg.voz;return (v?'<p style="margin:12px 0 0"><b>Acento:</b> '+esc(v.explicacion)+'<br><b>Seguridad al hablar:</b> '+esc(v.explicacion_seguridad)+'</p>':'')+'<p style="margin:12px 0"><b>Resumen:</b> '+esc(e.resumen)+'</p><div class=grid3 style="margin:14px 0">'+critBox('Experiencia',c.experiencia)+critBox('Carisma',c.carisma)+critBox('Comunicacion',c.comunicacion)+'</div><h2 style="font-size:14px;margin:16px 0 6px">Respuesta por pregunta (audio + transcripcion)</h2>'+preg+(e.fortalezas&&e.fortalezas.length?'<h2 style="font-size:14px;margin:16px 0 6px">Fortalezas</h2><div class=tags>'+tg(e.fortalezas)+'</div>':'')+(e.preocupaciones&&e.preocupaciones.length?'<h2 style="font-size:14px;margin:16px 0 6px">Preocupaciones</h2><div class=tags>'+tg(e.preocupaciones)+'</div>':'')+(e.banderas_rojas&&e.banderas_rojas.length?'<h2 style="font-size:14px;margin:16px 0 6px">Banderas rojas</h2><div class=tags>'+tg(e.banderas_rojas,'red')+'</div>':'')+'<div class=row style=margin-top:14px><button class="secondary sm" data-re='+reg.id+'>Evaluar</button><button class=ghost data-del='+reg.id+'>Eliminar</button></div>';}
 // Etiquetas de voz: acento y que tan seguro suena.
+// Cortes calibrados con el oido de Hector (12/29): Gift Jerome (6) suena bajo, Davidson Odoemelam (7) fuerte. El detector casi nunca baja de 6.
+// 'bajo' va en verde para distinguirlo de un vistazo.
+const acentoBajo=v=>v.acento==='Americano'||v.acento==='Britanico'||(v.acento==='Nigeriano'&&v.carga<=6);
 function acentoTxt(v){
   if(v.acento==='Americano')return '🇺🇸 Acento americano';if(v.acento==='Britanico')return '🇬🇧 Acento de Inglaterra';
-  if(v.acento==='Nigeriano')return '🇳🇬 Acento nigeriano '+(v.carga<6?'ligero':v.carga<7?'medio':'fuerte');
+  if(v.acento==='Nigeriano')return '🇳🇬 Acento nigeriano '+(v.carga<=6?'bajo':v.carga<7?'medio':'fuerte');
   return v.acento==='Otro'?'🌍 Otro acento':'🌍 Acento no claro';
 }
 function seguridadTxt(v){
@@ -57,7 +60,7 @@ function seguridadTxt(v){
   if(v.leyendo)return ['📖 Está leyendo','v-med']; // leyendo cualquiera suena seguro
   return v.confianza>=7.5?['💪 Muy seguro','v-bien']:['🙂 Tranquilo','v-nor'];
 }
-function vozTags(c){const v=c.voz;if(!v)return '';const [s,cl]=seguridadTxt(v);return '<div class=cvoz><span title="'+esc(v.explicacion)+'">'+acentoTxt(v)+'</span><span class='+cl+' title="'+esc(v.explicacion_seguridad)+'">'+s+'</span>'+'</div>';}
+function vozTags(c){const v=c.voz;if(!v)return '';const [s,cl]=seguridadTxt(v);return '<div class=cvoz><span'+(acentoBajo(v)?' class=v-bien':'')+' title="'+esc(v.explicacion)+'">'+acentoTxt(v)+'</span><span class='+cl+' title="'+esc(v.explicacion_seguridad)+'">'+s+'</span>'+'</div>';}
 let oyendo=null;
 function sellos(c){const est=c.estado||'nuevo',dec=c.decision||'';return (est==='contactado'?'<span class="badge est-cont">✅ Conectado</span> ':est==='visto'?'<span class="badge est-visto">👁 Visto</span> ':'')+(dec==='procesar'?'<span class="badge dec-proc">✅ En proceso</span>':dec==='tal_vez'?'<span class="badge dec-maybe">❓ Tal vez</span>':dec==='rechazado'?'<span class="badge dec-rej">❌ Rechazado</span>':'');}
 function botonesDecision(c){const dec=c.decision||'';const b=(v,cl,lb)=>'<button class="dbtn '+cl+(dec===v?' on':'')+'" data-decid="'+c.id+'" data-decval="'+v+'">'+lb+'</button>';return b('procesar','dproc','✅ Procesar')+b('tal_vez','dmaybe','❓ Tal vez')+b('rechazado','drej','❌ Rechazar');}
