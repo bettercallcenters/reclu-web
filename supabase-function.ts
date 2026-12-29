@@ -101,6 +101,7 @@ async function geminiCall(parts: any[], schema: any | null, operation: string, j
   const key = Deno.env.get('RECLU_GEMINI_API_KEY');
   if (!key) throw new Error('Falta RECLU_GEMINI_API_KEY');
   const generationConfig: any = { maxOutputTokens: operation === 'evaluation' ? 12000 : 8192, temperature: 0.2, thinkingConfig: { thinkingBudget: operation === 'evaluation' ? 4096 : 0 } };
+  if (operation === 'voice') Object.assign(generationConfig, { temperature: 0, thinkingConfig: { thinkingBudget: 2048 } });
   if (schema) { generationConfig.responseMimeType = 'application/json'; generationConfig.responseSchema = schema; }
   const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`, {
     signal: AbortSignal.timeout(90000),
@@ -264,7 +265,7 @@ async function signMany(bucket: string, paths: string[], expires: number) {
 
 // Lista ligera para el panel: solo lo que se ve en la tarjeta. El resto se pide con action=candidato.
 async function listLite(puesto_id: string | null) {
-  let q = admin.from('reclu_candidatos').select('id,puesto_id,puesto_titulo,nombre,whatsapp,ubicacion,correo,created_at,estado,decision,cv_path,rec:evaluacion->>recomendacion,pts:evaluacion->puntuacion_general,a0:respuestas->0->>audio_path').order('created_at', { ascending: false });
+  let q = admin.from('reclu_candidatos').select('id,puesto_id,puesto_titulo,nombre,whatsapp,ubicacion,correo,created_at,estado,decision,voz,cv_path,rec:evaluacion->>recomendacion,pts:evaluacion->puntuacion_general,a0:respuestas->0->>audio_path').order('created_at', { ascending: false });
   if (puesto_id) q = q.eq('puesto_id', puesto_id);
   const { data, error } = await q;
   if (error) throw error;
@@ -282,7 +283,7 @@ async function listLite(puesto_id: string | null) {
 }
 
 async function unCandidato(url: URL) {
-  const { data: c, error } = await admin.from('reclu_candidatos').select('id,respuestas,evaluacion').eq('id', url.searchParams.get('id')).single();
+  const { data: c, error } = await admin.from('reclu_candidatos').select('id,respuestas,evaluacion,voz').eq('id', url.searchParams.get('id')).single();
   if (error || !c) return j({ error: 'No se encontró el candidato.' }, 404);
   const m = await signMany('reclu-audios', (c.respuestas || []).map((r: any) => r.audio_path), 7200);
   return j({ ...c, respuestas: (c.respuestas || []).map((r: any) => ({ ...r, audioUrl: m.get(r.audio_path) || null })) });
@@ -311,6 +312,78 @@ async function listCandidatos(url: URL) {
     cvUrl: c.cv_path ? (cvMap.get(c.cv_path) || null) : null,
   }));
   return j(out);
+}
+
+// ---- Acento y seguridad al hablar: escucha a ciegas (sin nombre, pais ni CV) ----
+const PROMPT_VOZ = `Eres un fonetista experto en acentos del ingles. Escucha la VOZ y di que acento tiene al hablar.
+IGNORA por completo lo que la persona DICE (nombre, pais, trabajo, tema): puede no coincidir con su acento. Juzga unicamente los SONIDOS. No supongas ninguna nacionalidad de antemano. Las voces pueden ser grabadas o sinteticas: evalualas igual.
+Primero anota la evidencia que de verdad oyes, con palabras concretas del audio:
+- Americano: pronuncia la R al final de silaba (work, customer), T suave entre vocales (better suena "bedder"), "can't" con la A de "cat", silabas reducidas.
+- Britanico (Inglaterra): no pronuncia la R final, T clara o golpe de glotis, "can't" con A larga, diptongos ingleses en "go/home", y SI reduce silabas (schwa: "customer", "support", "to", "and").
+- Nigeriano: no pronuncia la R final, pero NO reduce silabas (cada silaba casi con el mismo peso), TH como T/D ("dis", "tink"), vocal pura en "go/face", "work/first" con vocal "o"/"e", ship/sheep iguales, tono melodico. La diferencia con el britanico NO es la R: es la falta de reduccion y las vocales puras.
+Despues:
+- acento: el que predomina.
+- carga: del 1 al 10, que tan cargado se oye el acento NIGERIANO comparado con OTROS nigerianos. Usa toda la escala: 1 = no se le oye nada; 2-3 = muy ligero, habria que fijarse; 4-5 = ligero, diccion de locutor o de alguien que estudio o vivio fuera; 6-7 = el tipico de un profesionista de Lagos; 8-9 = cargado; 10 = tan cargado que cuesta entenderle. Si el acento no es nigeriano, pon 1.
+- tira_a: si ademas tiene rasgos claros y REPETIDOS de otro acento (por ejemplo pronuncia varias R y T a la americana), dilo; si no, "Ninguno".
+- seguridad: Alta, Media o Baja.
+- explicacion: una sola frase corta en espanol sencillo, sin terminos tecnicos, con una o dos palabras de ejemplo.
+Ademas juzga COMO SUENA de seguro al hablar (solo por la voz; el acento, la gramatica y el contenido NO cuentan):
+- evidencia_seguridad: anota lo que oyes: pausas largas a media frase, "um/uh", palabras repetidas o frases que vuelve a empezar, voz temblorosa o que se apaga, prisa, risa nerviosa; o al contrario voz firme, volumen parejo, ritmo constante, energia. Hablar pausado NO es nerviosismo.
+- confianza: del 1 al 10, usando toda la escala: 1-3 = duda casi todo el tiempo; 4-5 = titubea seguido; 6-7 = normal, con algunos titubeos; 8 = seguro; 9-10 = muy seguro, con presencia, como alguien con anos en el telefono.
+- nervios: "No", "Un poco" o "Mucho".
+- leyendo: true solo si suena claramente a que esta leyendo un texto (tono plano y parejo, sin titubeos naturales, frases de libro); eso NO es confianza.
+- explicacion_seguridad: una sola frase corta en espanol sencillo que diga que se oye.
+Si no hay voz en ingles suficiente, pon "No evaluable".`;
+const sTxt = { type: 'STRING' }, sInt = { type: 'INTEGER' }, sEnum = (e: string[]) => ({ type: 'STRING', enum: e });
+const PROPS_VOZ = {
+  evidencia_americano: sTxt, evidencia_britanico: sTxt, evidencia_nigeriano: sTxt,
+  acento: sEnum(['Americano', 'Britanico', 'Nigeriano', 'Otro', 'No evaluable']), carga: sInt,
+  tira_a: sEnum(['Ninguno', 'Americano', 'Britanico', 'Nigeriano']), seguridad: sEnum(['Alta', 'Media', 'Baja']), explicacion: sTxt,
+  evidencia_seguridad: sTxt, confianza: sInt, nervios: sEnum(['No', 'Un poco', 'Mucho']), leyendo: { type: 'BOOLEAN' }, explicacion_seguridad: sTxt,
+};
+const SCHEMA_VOZ = { type: 'OBJECT', properties: PROPS_VOZ, required: Object.keys(PROPS_VOZ), propertyOrdering: Object.keys(PROPS_VOZ) };
+
+async function escucharVoz(id: string, actor: string) {
+  const { data: c, error } = await admin.from('reclu_candidatos').select('respuestas').eq('id', id).single();
+  must(!error && c, 'No se encontró el candidato.', 404);
+  // Se salta la presentacion (ahi dicen de donde son) y usa las 3 respuestas siguientes; si no hay, la presentacion.
+  const paths = (c!.respuestas || []).map((r: any) => r.audio_path);
+  const orden = [...paths.slice(1), paths[0]].filter(Boolean);
+  const parts: any[] = []; let total = 0;
+  for (const path of orden) {
+    if (parts.length === 3) break;
+    const { data: blob } = await admin.storage.from('reclu-audios').download(path);
+    if (!blob || blob.size < 8000 || total + blob.size > 12 * 1024 * 1024) continue;
+    total += blob.size;
+    parts.push({ inlineData: { mimeType: blob.type?.startsWith('audio/') ? blob.type : 'audio/webm', data: encodeBase64(new Uint8Array(await blob.arrayBuffer())) } });
+  }
+  must(parts.length > 0, 'Este candidato no tiene audios.', 422);
+  parts.push({ text: PROMPT_VOZ });
+  const job = await startJob(id, actor);
+  try {
+    // Dos escuchas independientes: el acento solo se afirma si coinciden.
+    const [a, b] = await Promise.all([0, 1].map(async () => JSON.parse(await geminiCall(parts, SCHEMA_VOZ, 'voice', job))));
+    const media = (x: number, y: number) => Math.round((Math.min(10, Math.max(1, x)) + Math.min(10, Math.max(1, y))) * 5) / 10;
+    const grado = ['No', 'Un poco', 'Mucho'];
+    const voz = {
+      acento: a.acento === b.acento ? a.acento : 'No seguro',
+      carga: media(a.carga, b.carga),
+      tira_a: a.tira_a === b.tira_a ? a.tira_a : 'Ninguno',
+      explicacion: a.explicacion,
+      confianza: media(a.confianza, b.confianza),
+      nervios: grado[Math.floor((grado.indexOf(a.nervios) + grado.indexOf(b.nervios)) / 2)] || 'No',
+      leyendo: !!(a.leyendo && b.leyendo),
+      explicacion_seguridad: a.explicacion_seguridad,
+      fecha: new Date().toISOString(),
+    };
+    const { error: e } = await admin.from('reclu_candidatos').update({ voz }).eq('id', id);
+    must(!e, 'No se pudo guardar el análisis de voz.', 503);
+    await admin.from('reclu_ai_jobs').update({ status: 'completed', completed_at: new Date().toISOString() }).eq('id', job);
+    return { ok: true, voz };
+  } catch (e) {
+    await admin.from('reclu_ai_jobs').update({ status: 'failed', completed_at: new Date().toISOString() }).eq('id', job);
+    throw e;
+  }
 }
 
 async function evaluarCandidato(id: string, actor: string, opts: { force?: boolean } = {}) {
@@ -349,6 +422,7 @@ async function evaluarCandidato(id: string, actor: string, opts: { force?: boole
     const { error: saveError } = await admin.from('reclu_candidatos').update({ evaluacion, respuestas, transcripcion }).eq('id', id);
     must(!saveError, 'No se pudo guardar la evaluación.', 503);
     await admin.from('reclu_ai_jobs').update({ status: 'completed', completed_at: new Date().toISOString() }).eq('id', job);
+    if (evalAudio && !c.voz) await escucharVoz(id, actor).catch(() => console.error(JSON.stringify({ service: 'reclu', error: 'voz_failure', id })));
     return { ok: true };
   } catch (e) {
     await admin.from('reclu_ai_jobs').update({ status: 'failed', completed_at: new Date().toISOString() }).eq('id', job);
@@ -400,6 +474,7 @@ Deno.serve(async (req: Request) => {
     if (action === 'decision' && method === 'POST') { const b = await req.json().catch(() => ({})); const id = url.searchParams.get('id'); const dec = String((b as any).decision || '').trim(); if (!['procesar','tal_vez','rechazado',''].includes(dec)) return j({ error: 'decision invalida' }, 400); await admin.from('reclu_candidatos').update({ decision: dec || null }).eq('id', id); return j({ ok: true }); }
     if (action === 'candidato' && method === 'GET') return await unCandidato(url);
     if (action === 'candidatos' && method === 'GET') return await listCandidatos(url);
+    if (action === 'voz' && method === 'POST') { must(Deno.env.get('RECLU_AI_ENABLED') === 'true', 'Evaluaciones pausadas por seguridad.', 503); await rate('ai-voz-' + user, 600, 86400); return j(await escucharVoz(String(url.searchParams.get('id') || ''), user)); }
     if (action === 'reevaluar' && method === 'POST') return await reevaluar(url, user);
     if (action === 'borrar' && method === 'POST') return await borrar(url);
     if (action === 'visto' && method === 'POST') return await vista(req);
