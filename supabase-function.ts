@@ -343,8 +343,26 @@ const PROPS_VOZ = {
 };
 const SCHEMA_VOZ = { type: 'OBJECT', properties: PROPS_VOZ, required: Object.keys(PROPS_VOZ), propertyOrdering: Object.keys(PROPS_VOZ) };
 
+// El oido del dueño manda sobre el detector: guarda su correccion y deja lo que dijo la IA en *_ia para calibrar.
+const ACENTOS: Record<string, { acento: string; carga: number }> = {
+  americano: { acento: 'Americano', carga: 1 }, bajo: { acento: 'Nigeriano', carga: 5 },
+  medio: { acento: 'Nigeriano', carga: 6.5 }, fuerte: { acento: 'Nigeriano', carga: 8 },
+};
+async function corregirAcento(id: string, valor: string) {
+  const nuevo = Object.hasOwn(ACENTOS, valor) ? ACENTOS[valor] : null;
+  must(!!nuevo, 'Acento inválido.', 400);
+  const { data: c, error } = await admin.from('reclu_candidatos').select('voz').eq('id', id).single();
+  must(!error && c, 'No se encontró el candidato.', 404);
+  must(!!c!.voz, 'Este candidato todavía no tiene análisis de voz.', 409);
+  const v = c!.voz;
+  const voz = { ...v, ...nuevo, acento_ia: v.acento_ia ?? v.acento, carga_ia: v.carga_ia ?? v.carga, corregido_por: 'Hector', corregido_el: new Date().toISOString() };
+  const { error: e } = await admin.from('reclu_candidatos').update({ voz }).eq('id', id);
+  must(!e, 'No se pudo guardar el acento.', 503);
+  return { ok: true, voz };
+}
+
 async function escucharVoz(id: string, actor: string) {
-  const { data: c, error } = await admin.from('reclu_candidatos').select('respuestas').eq('id', id).single();
+  const { data: c, error } = await admin.from('reclu_candidatos').select('respuestas,voz').eq('id', id).single();
   must(!error && c, 'No se encontró el candidato.', 404);
   // Se salta la presentacion (ahi dicen de donde son) y usa las 3 respuestas siguientes; si no hay, la presentacion.
   const paths = (c!.respuestas || []).map((r: any) => r.audio_path);
@@ -376,6 +394,8 @@ async function escucharVoz(id: string, actor: string) {
       explicacion_seguridad: a.explicacion_seguridad,
       fecha: new Date().toISOString(),
     };
+    const antes = c!.voz;
+    if (antes?.corregido_por) Object.assign(voz, { acento_ia: voz.acento, carga_ia: voz.carga, acento: antes.acento, carga: antes.carga, corregido_por: antes.corregido_por, corregido_el: antes.corregido_el });
     const { error: e } = await admin.from('reclu_candidatos').update({ voz }).eq('id', id);
     must(!e, 'No se pudo guardar el análisis de voz.', 503);
     await admin.from('reclu_ai_jobs').update({ status: 'completed', completed_at: new Date().toISOString() }).eq('id', job);
@@ -472,6 +492,7 @@ Deno.serve(async (req: Request) => {
     if (action === 'borrar_puesto' && method === 'POST') { await admin.from('reclu_puestos').delete().eq('id', url.searchParams.get('id')); return j({ ok: true }); }
     if (action === 'estado' && method === 'POST') { const b = await req.json().catch(() => ({})); const id = url.searchParams.get('id'); const est = String((b as any).estado || '').trim(); if (!['nuevo','visto','contactado'].includes(est)) return j({ error: 'estado invalido' }, 400); await admin.from('reclu_candidatos').update({ estado: est }).eq('id', id); return j({ ok: true }); }
     if (action === 'decision' && method === 'POST') { const b = await req.json().catch(() => ({})); const id = url.searchParams.get('id'); const dec = String((b as any).decision || '').trim(); if (!['procesar','tal_vez','rechazado',''].includes(dec)) return j({ error: 'decision invalida' }, 400); await admin.from('reclu_candidatos').update({ decision: dec || null }).eq('id', id); return j({ ok: true }); }
+    if (action === 'acento' && method === 'POST') { const b = await req.json().catch(() => ({})); return j(await corregirAcento(String(url.searchParams.get('id') || ''), String((b as any).acento || ''))); }
     if (action === 'candidato' && method === 'GET') return await unCandidato(url);
     if (action === 'candidatos' && method === 'GET') return await listCandidatos(url);
     if (action === 'voz' && method === 'POST') { must(Deno.env.get('RECLU_AI_ENABLED') === 'true', 'Evaluaciones pausadas por seguridad.', 503); await rate('ai-voz-' + user, 600, 86400); return j(await escucharVoz(String(url.searchParams.get('id') || ''), user)); }
