@@ -262,8 +262,35 @@ async function signMany(bucket: string, paths: string[], expires: number) {
   return map;
 }
 
+// Lista ligera para el panel: solo lo que se ve en la tarjeta. El resto se pide con action=candidato.
+async function listLite(puesto_id: string | null) {
+  let q = admin.from('reclu_candidatos').select('id,puesto_id,puesto_titulo,nombre,whatsapp,ubicacion,correo,created_at,estado,decision,cv_path,rec:evaluacion->>recomendacion,pts:evaluacion->puntuacion_general,a0:respuestas->0->>audio_path').order('created_at', { ascending: false });
+  if (puesto_id) q = q.eq('puesto_id', puesto_id);
+  const { data, error } = await q;
+  if (error) throw error;
+  const rows = (data || []) as any[];
+  const [audioMap, cvMap] = await Promise.all([
+    signMany('reclu-audios', rows.map((c) => c.a0), 7200),
+    signMany('reclu-cvs', rows.map((c) => c.cv_path), 7200),
+  ]);
+  return j(rows.map(({ rec, pts, a0, cv_path, ...c }) => ({
+    ...c,
+    evaluacion: rec || pts != null ? { recomendacion: rec, puntuacion_general: pts } : null,
+    audio0Url: audioMap.get(a0) || null,
+    cvUrl: cvMap.get(cv_path) || null,
+  })));
+}
+
+async function unCandidato(url: URL) {
+  const { data: c, error } = await admin.from('reclu_candidatos').select('id,respuestas,evaluacion').eq('id', url.searchParams.get('id')).single();
+  if (error || !c) return j({ error: 'No se encontró el candidato.' }, 404);
+  const m = await signMany('reclu-audios', (c.respuestas || []).map((r: any) => r.audio_path), 7200);
+  return j({ ...c, respuestas: (c.respuestas || []).map((r: any) => ({ ...r, audioUrl: m.get(r.audio_path) || null })) });
+}
+
 async function listCandidatos(url: URL) {
   const puesto_id = url.searchParams.get('puesto_id');
+  if (url.searchParams.get('lite') === '1') return await listLite(puesto_id);
   let q = admin.from('reclu_candidatos').select('*').order('created_at', { ascending: false });
   if (puesto_id) q = q.eq('puesto_id', puesto_id);
   const { data } = await q;
@@ -367,10 +394,11 @@ Deno.serve(async (req: Request) => {
     if (action === 'verificar' && method === 'POST') return await login(req, true);
     let user = 'panel'; try { user = await actor(req); } catch { /* Panel abierto: acceso sin login por decisión del dueño. */ }
     if (action === 'puestos' && method === 'GET') { const { data } = await admin.from('reclu_puestos').select('*').order('created_at', { ascending: true }); return j(data || []); }
-    if (action === 'guardar_puesto' && method === 'POST') { const b = await req.json(); if (b.id) { const { data } = await admin.from('reclu_puestos').update({ titulo: b.titulo, descripcion: b.descripcion ?? '', instrucciones: b.instrucciones, preguntas: b.preguntas, activo: b.activo ?? true }).eq('id', b.id).select().single(); return j(data); } const { data } = await admin.from('reclu_puestos').insert({ titulo: b.titulo, descripcion: b.descripcion ?? '', instrucciones: b.instrucciones, preguntas: b.preguntas }).select().single(); return j(data); }
+    if (action === 'guardar_puesto' && method === 'POST') { const b = await req.json(); const pais = b.pais_cc === undefined ? {} : { pais_cc: String(b.pais_cc || '').replace(/\D/g, '').slice(0, 4) || null }; if (b.id) { const { data } = await admin.from('reclu_puestos').update({ titulo: b.titulo, descripcion: b.descripcion ?? '', instrucciones: b.instrucciones, preguntas: b.preguntas, activo: b.activo ?? true, ...pais }).eq('id', b.id).select().single(); return j(data); } const { data } = await admin.from('reclu_puestos').insert({ titulo: b.titulo, descripcion: b.descripcion ?? '', instrucciones: b.instrucciones, preguntas: b.preguntas, ...pais }).select().single(); return j(data); }
     if (action === 'borrar_puesto' && method === 'POST') { await admin.from('reclu_puestos').delete().eq('id', url.searchParams.get('id')); return j({ ok: true }); }
     if (action === 'estado' && method === 'POST') { const b = await req.json().catch(() => ({})); const id = url.searchParams.get('id'); const est = String((b as any).estado || '').trim(); if (!['nuevo','visto','contactado'].includes(est)) return j({ error: 'estado invalido' }, 400); await admin.from('reclu_candidatos').update({ estado: est }).eq('id', id); return j({ ok: true }); }
     if (action === 'decision' && method === 'POST') { const b = await req.json().catch(() => ({})); const id = url.searchParams.get('id'); const dec = String((b as any).decision || '').trim(); if (!['procesar','tal_vez','rechazado',''].includes(dec)) return j({ error: 'decision invalida' }, 400); await admin.from('reclu_candidatos').update({ decision: dec || null }).eq('id', id); return j({ ok: true }); }
+    if (action === 'candidato' && method === 'GET') return await unCandidato(url);
     if (action === 'candidatos' && method === 'GET') return await listCandidatos(url);
     if (action === 'reevaluar' && method === 'POST') return await reevaluar(url, user);
     if (action === 'borrar' && method === 'POST') return await borrar(url);
