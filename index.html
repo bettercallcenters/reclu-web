@@ -41,7 +41,7 @@ function waInfo(c){
   }
   return {num:d,ok:propio&&FORMATO[cc]?FORMATO[cc].test(d):/^[1-9]\d{9,14}$/.test(d)};
 }
-function wa(c){const w=waInfo(c);return w.num?'<a class=wa target=_blank href="https://wa.me/'+w.num+'">'+esc(c.whatsapp)+'</a>'+(w.ok?'':'<span class="tag red">⚠️ Número incompleto</span>'):'';}
+function wa(c){const w=waInfo(c);return w.num?'<a class=wa href="whatsapp://send?phone='+w.num+'">+'+w.num+'</a>'+(w.ok?'':'<span class="tag red">⚠️ Número incompleto</span>'):'';}
 function mensajeContacto(c){const p=puestos.find(x=>x.id===c.puesto_id);return p&&p.idioma==='en'?'Hi '+(c.nombre||'')+'! We saw your application for '+(c.puesto_titulo||'the position')+' and we would like to continue with your process. When you have a moment, could you confirm here? Thank you!':'Hola '+(c.nombre||'')+'! Vimos tu aplicacion para '+(c.puesto_titulo||'el puesto')+' y nos gustaria continuar tu proceso. Cuando puedas, me confirmas por aqui? Gracias!';}
 function critBox(l,c){return '<div class=kpi><div class=lbl>'+l+'</div>'+pips(c&&c.puntuacion||0,5)+'<div class=cmt>'+esc(c&&c.comentario)+'</div></div>';}
 function detalles(reg){const e=reg.evaluacion||{},c=e.criterios||{};const preg=(e.preguntas||[]).map((q,i)=>{const r=reg.respuestas&&reg.respuestas[i]||{};const au=r.audioUrl?'<audio controls preload=none src="'+r.audioUrl+'"></audio>':'';const tx=r.transcripcion?'<div class=qtx>'+esc(r.transcripcion)+'</div>':'';return '<div class=qitem><div class=row style=justify-content:space-between><b style=font-size:14px>'+esc(q.pregunta)+'</b>'+(q.respondio?pips(q.puntuacion,5):'<span class="tag red">No respondio</span>')+'</div>'+au+tx+'<div class=muted style=margin-top:6px>'+esc(q.evaluacion)+'</div></div>';}).join('');const tg=(a,cl)=>(a||[]).map(t=>'<span class="tag '+(cl||'')+'">'+esc(t)+'</span>').join('');return '<p style="margin:12px 0"><b>Resumen:</b> '+esc(e.resumen)+'</p><div class=grid3 style="margin:14px 0">'+critBox('Experiencia',c.experiencia)+critBox('Carisma',c.carisma)+critBox('Comunicacion',c.comunicacion)+'</div><h2 style="font-size:14px;margin:16px 0 6px">Respuesta por pregunta (audio + transcripcion)</h2>'+preg+(e.fortalezas&&e.fortalezas.length?'<h2 style="font-size:14px;margin:16px 0 6px">Fortalezas</h2><div class=tags>'+tg(e.fortalezas)+'</div>':'')+(e.preocupaciones&&e.preocupaciones.length?'<h2 style="font-size:14px;margin:16px 0 6px">Preocupaciones</h2><div class=tags>'+tg(e.preocupaciones)+'</div>':'')+(e.banderas_rojas&&e.banderas_rojas.length?'<h2 style="font-size:14px;margin:16px 0 6px">Banderas rojas</h2><div class=tags>'+tg(e.banderas_rojas,'red')+'</div>':'')+'<div class=row style=margin-top:14px><button class="secondary sm" data-re='+reg.id+'>Evaluar</button><button class=ghost data-del='+reg.id+'>Eliminar</button></div>';}
@@ -89,13 +89,22 @@ async function cambiar(c,campo,val){
   try{await p;}catch(e){if(c[campo]===val){c[campo]=antes;cambios++;renderLista();}throw new Error('No se guardó el cambio de '+c.nombre+': '+e.message);}
   finally{cambios++;if(enCola.get(k)===p)enCola.delete(k);}
 }
+// Abre el chat directo en la app de WhatsApp, sin la pagina intermedia. Si no abre, deja el enlace web a la mano.
+function abrirWhatsApp(c,num){
+  const q=encodeURIComponent(mensajeContacto(c));
+  let a=$('#aviso-wa');if(!a){document.body.insertAdjacentHTML('beforeend','<div id=aviso-wa style="position:fixed;bottom:20px;right:20px;z-index:9;background:#fff;border:1px solid var(--line);border-radius:12px;padding:12px 16px;font-size:14px;box-shadow:0 4px 14px rgba(20,30,60,.25)"></div>');a=$('#aviso-wa');}
+  a.innerHTML='💬 Abriendo el chat de <b>'+esc(c.nombre)+'</b> (+'+num+')<br><a class=wa target=_blank href="https://web.whatsapp.com/send?phone='+num+'&text='+q+'">¿No abrió? Ábrelo en WhatsApp Web</a>';
+  clearTimeout(abrirWhatsApp.t);abrirWhatsApp.t=setTimeout(()=>a.remove(),15000);
+  irA('whatsapp://send?phone='+num+'&text='+q);
+}
+const irA=u=>{const a=document.createElement('a');a.href=u;a.click();};
 async function clicLista(ev){
   const b=ev.target.closest('button');if(!b)return;const d=b.dataset;
   try{
     if(d.toggle){const det=document.getElementById('det-'+d.toggle);if(det.style.display==='none')await abrirDetalle(d.toggle);else{det.style.display='none';b.textContent='Ver detalles';expanded.delete(d.toggle);}}
     else if(d.decid){const c=buscarCand(d.decid);if(!c)return;await cambiar(c,'decision',c.decision===d.decval?'':d.decval);}
     else if(d.visto){const c=buscarCand(d.visto);if(!c)return;await cambiar(c,'estado','visto');}
-    else if(d.contactar){const c=buscarCand(d.contactar);if(!c)return;const w=waInfo(c);if(!w.ok&&!confirm('El número de '+c.nombre+' ('+(c.whatsapp||'vacío')+') parece incompleto y WhatsApp quizá no lo abra. ¿Intentar de todos modos?'))return;window.open('https://wa.me/'+w.num+'?text='+encodeURIComponent(mensajeContacto(c)),'_blank');await cambiar(c,'estado','contactado');}
+    else if(d.contactar){const c=buscarCand(d.contactar);if(!c)return;const w=waInfo(c);if(!w.ok&&!confirm('El número de '+c.nombre+' ('+(c.whatsapp||'vacío')+') parece incompleto y WhatsApp quizá no lo abra. ¿Intentar de todos modos?'))return;abrirWhatsApp(c,w.num);await cambiar(c,'estado','contactado');}
     else if(d.del){if(!confirm('Eliminar candidato?'))return;await api('borrar&id='+d.del,{method:'POST'});await loadCandidatos(true);}
     else if(d.re){b.disabled=true;b.innerHTML='<span class=spin></span>Evaluando...';try{await api('reevaluar&id='+d.re,{method:'POST'});await loadCandidatos(true);}finally{b.disabled=false;b.textContent='Evaluar';}}
   }catch(e){error(e);}
