@@ -146,6 +146,17 @@ async function loadCandidatos(force){
   if(!force&&[...document.querySelectorAll('audio')].some(a=>!a.paused))return;
   lastSig=sig;cargadoEn=Date.now();detCache.clear();$('#banner').textContent='';render(evals);
 }
+// Un solo link: si hay una version mas nueva publicada, se recarga sola al abrir; si ya estas trabajando, avisa.
+if(_p.has('v')){_p.delete('v');history.replaceState(null,'',location.pathname+(_p.size?'?'+_p:'')+location.hash);}
+async function revisarVersion(alAbrir){
+  try{
+    const r=await fetch(location.pathname,{method:'HEAD',cache:'no-store'}),lm=r.ok&&r.headers.get('last-modified');
+    if(!lm||new Date(lm)-new Date(document.lastModified)<1000)return;
+    if(alAbrir&&sessionStorage.getItem('version')!==lm){sessionStorage.setItem('version',lm);location.reload();return;}
+    if(!alAbrir&&!$('#version-nueva'))document.body.insertAdjacentHTML('beforeend','<button id=version-nueva onclick="location.reload()" style="position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:9;box-shadow:0 4px 14px rgba(20,30,60,.3)">&#8635; Hay una versión nueva. Actualizar</button>');
+  }catch(e){/* sin internet: se revisa despues */}
+}
+revisarVersion(true);setInterval(()=>{if(!document.hidden)revisarVersion(false);},300000);
 document.addEventListener('play',e=>{document.querySelectorAll('audio').forEach(a=>{if(a!==e.target)a.pause();});},true);
 const callback=new URLSearchParams(location.hash.slice(1));const accessToken=callback.get('access_token');history.replaceState(null,'',location.pathname+location.search);if(accessToken){sessionToken=accessToken;$('#login').hidden=true;$('#panel').hidden=false;init().catch(e=>showLogin(e.message));}else{sessionToken='open';$('#login').hidden=true;$('#panel').hidden=false;init().catch(e=>{$('#banner').textContent=e.message;});}setInterval(()=>{if(sessionToken&&!document.hidden)loadCandidatos(false).catch(e=>{$('#banner').textContent=e.message;});},60000);
 </script></body></html>
